@@ -6,9 +6,9 @@ description = "Key Sequential Executor for Tokio"
 license = "MIT"
 repository = "https://github.com/jano7/tokio-keyed-executor"
 readme = "README.md"
-rust-version = "1.100"
+rust-version = "1.88"
 keywords = ["key", "sequential", "executor", "tokio"]
 categories = ["asynchronous", "concurrency"]
 
 [dependencies]
-tokio = "1.54.1"
+tokio = { version = "1.54.1", features = ["full"] }
