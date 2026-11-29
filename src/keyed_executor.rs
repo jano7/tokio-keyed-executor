@@ -3,7 +3,7 @@ use std::hash::Hash;
 use tokio::sync::mpsc;
 
 struct Worker<Key, In> {
-    sender: mpsc::Sender<(Key, In)>,
+    sender: mpsc::UnboundedSender<(Key, In)>,
     queued: u32,
 }
 
@@ -14,7 +14,7 @@ where
 {
     fn new<Out, F, Fut>(
         task: F,
-        completed: mpsc::Sender<Key>,
+        completed: mpsc::UnboundedSender<Key>,
         output: mpsc::Sender<(Key, Out)>,
     ) -> Self
     where
@@ -22,20 +22,20 @@ where
         Fut: Future<Output = Out> + Send + 'static,
         Out: Send + 'static,
     {
-        let (sender, mut receiver) = mpsc::channel::<(Key, In)>(16);
+        let (sender, mut receiver) = mpsc::unbounded_channel::<(Key, In)>();
         tokio::spawn(async move {
             while let Some((key, input)) = receiver.recv().await {
                 let out = (task)(key.clone(), input).await;
                 let _ = output.send((key.clone(), out)).await;
-                let _ = completed.send(key).await;
+                let _ = completed.send(key);
             }
         });
         Self { sender, queued: 0 }
     }
 
-    async fn send(&mut self, key: Key, value: In) {
+    fn send(&mut self, key: Key, value: In) {
         self.queued = self.queued.saturating_add(1);
-        let _ = self.sender.send((key, value)).await;
+        let _ = self.sender.send((key, value));
     }
 
     fn completed(&mut self) -> bool {
@@ -44,6 +44,7 @@ where
     }
 }
 
+#[derive(Clone)]
 pub struct KeyedSender<Key, In> {
     input: mpsc::Sender<(Key, In)>,
 }
@@ -76,30 +77,43 @@ where
 {
     let (input, mut input_recv) = mpsc::channel::<(Key, In)>(16);
     let (output_sender, output) = mpsc::channel(16);
+    let (completed, mut completed_recv) = mpsc::unbounded_channel();
+    let mut available_workers = Vec::with_capacity(16);
+    for _ in 0..16 {
+        available_workers.push(Worker::new(
+            task.clone(),
+            completed.clone(),
+            output_sender.clone(),
+        ));
+    }
+    let mut waiting_for_completion = 0u32;
+    let mut active_workers = HashMap::<Key, Worker<Key, In>>::new();
 
     tokio::spawn(async move {
-        let (completed, mut completed_recv) = mpsc::channel(16);
-        let mut active_workers = HashMap::<Key, Worker<Key, In>>::new();
         loop {
             tokio::select! {
-                input = input_recv.recv() => {
+                input = input_recv.recv(), if waiting_for_completion < 16 && !available_workers.is_empty() => {
                     let Some((key, input)) = input else {
                         break;
                     };
                     match active_workers.entry(key.clone()) {
                         Entry::Occupied(mut occupied_entry) => {
-                            occupied_entry.get_mut().send(key, input).await;
+                            occupied_entry.get_mut().send(key, input);
                         },
                         Entry::Vacant(vacant_entry) => {
-                            let mut worker = Worker::new(task.clone(), completed.clone(), output_sender.clone());
-                            worker.send(key, input).await;
-                            vacant_entry.insert(worker);
+                            if let Some(mut worker) = available_workers.pop() {
+                                worker.send(key, input);
+                                vacant_entry.insert(worker);
+                            }
                         },
                     }
+                    waiting_for_completion = waiting_for_completion.saturating_add(1);
                 },
                 Some(key) = completed_recv.recv() => {
-                    if let Some(worker) = active_workers.get_mut(&key) && worker.completed() {
-                        active_workers.remove(&key);
+                    waiting_for_completion = waiting_for_completion.saturating_sub(1);
+                    if let Some(worker) = active_workers.get_mut(&key) && worker.completed()
+                        && let Some(worker) = active_workers.remove(&key) {
+                        available_workers.push(worker);
                     }
                 },
             }
