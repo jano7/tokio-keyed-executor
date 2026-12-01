@@ -67,6 +67,7 @@ impl<Key, Out> CompletionReceiver<Key, Out> {
 
 const BACKPRESSURE_THRESHOLD: usize = 16;
 
+// TODO change to input reader/output writer
 pub fn keyed_executor<Key, In, Out, F, Fut>(
     task: F,
 ) -> (KeyedSender<Key, In>, CompletionReceiver<Key, Out>)
@@ -216,6 +217,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "no kafka service"]
     async fn kafka() -> Result<(), Box<dyn std::error::Error>> {
         let props = HashMap::from([
             (
@@ -237,6 +239,8 @@ mod tests {
         consumer
             .subscribe_with_topics(vec!["my-topic".to_string()])
             .await?;
+
+        // let (sender, receiver) = mpsc::unbounded_channel::<String>();
 
         loop {
             let records = consumer.poll(Duration::from_millis(500)).await?;
