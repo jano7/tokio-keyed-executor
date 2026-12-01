@@ -65,6 +65,8 @@ impl<Key, Out> CompletionReceiver<Key, Out> {
     }
 }
 
+const BACKPRESSURE_THRESHOLD: usize = 16;
+
 pub fn keyed_executor<Key, In, Out, F, Fut>(
     task: F,
 ) -> (KeyedSender<Key, In>, CompletionReceiver<Key, Out>)
@@ -75,24 +77,24 @@ where
     F: Fn(Key, In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Out> + Send + 'static,
 {
-    let (input, mut input_recv) = mpsc::channel::<(Key, In)>(16);
-    let (output_sender, output) = mpsc::channel(16);
+    let (input, mut input_recv) = mpsc::channel::<(Key, In)>(BACKPRESSURE_THRESHOLD);
+    let (output_sender, output) = mpsc::channel(BACKPRESSURE_THRESHOLD);
     let (completed, mut completed_recv) = mpsc::unbounded_channel();
-    let mut available_workers = Vec::with_capacity(16);
-    for _ in 0..16 {
+    let mut available_workers = Vec::with_capacity(BACKPRESSURE_THRESHOLD);
+    for _ in 0..BACKPRESSURE_THRESHOLD {
         available_workers.push(Worker::new(
             task.clone(),
             completed.clone(),
             output_sender.clone(),
         ));
     }
-    let mut waiting_for_completion = 0u32;
+    let mut waiting_for_completion = 0usize;
     let mut active_workers = HashMap::<Key, Worker<Key, In>>::new();
 
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                input = input_recv.recv(), if waiting_for_completion < 16 && !available_workers.is_empty() => {
+                input = input_recv.recv(), if waiting_for_completion < BACKPRESSURE_THRESHOLD && !available_workers.is_empty() => {
                     let Some((key, input)) = input else {
                         break;
                     };
@@ -126,6 +128,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::keyed_executor;
+    use confluent_kafka::common::serialization::StringDeserializer;
+    use confluent_kafka::consumer::{Consumer, ConsumerConfig, KafkaConsumer};
     use std::collections::HashMap;
     use std::time::Duration;
     use tokio::time::timeout;
@@ -209,5 +213,46 @@ mod tests {
                 ("third", vec![200, 600, 400]),
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn kafka() -> Result<(), Box<dyn std::error::Error>> {
+        let props = HashMap::from([
+            (
+                "bootstrap.servers".to_string(),
+                "localhost:9092".to_string(),
+            ),
+            ("group.id".to_string(), "my-group".to_string()),
+            ("group.protocol".to_string(), "consumer".to_string()),
+            ("auto.offset.reset".to_string(), "earliest".to_string()),
+            ("enable.auto.commit".to_string(), "false".to_string()),
+        ]);
+        let config = ConsumerConfig::new(&props)?;
+        let mut consumer = KafkaConsumer::<String, String>::new(
+            config,
+            StringDeserializer::new(),
+            StringDeserializer::new(),
+        )?;
+
+        consumer
+            .subscribe_with_topics(vec!["my-topic".to_string()])
+            .await?;
+
+        loop {
+            let records = consumer.poll(Duration::from_millis(500)).await?;
+            for record in &records {
+                println!(
+                    "{} [{}] at offset {}: key={:?} value={:?}",
+                    record.topic(),
+                    record.partition(),
+                    record.offset(),
+                    record.key(),
+                    record.value()
+                );
+            }
+            if !records.is_empty() {
+                consumer.commit_async().await?;
+            }
+        }
     }
 }

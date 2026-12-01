@@ -12,3 +12,6 @@ categories = ["asynchronous", "concurrency"]
 
 [dependencies]
 tokio = { version = "1.54.1", features = ["full"] }
+
+[dev-dependencies]
+confluent-kafka = "1.0.0"
