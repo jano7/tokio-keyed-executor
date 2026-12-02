@@ -11,7 +11,9 @@ keywords = ["key", "sequential", "executor", "tokio"]
 categories = ["asynchronous", "concurrency"]
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1.54.1", features = ["full"] }
 
 [dev-dependencies]
 confluent-kafka = "1.0.0"
+tokio-stream = "0.1"
