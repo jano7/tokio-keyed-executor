@@ -1,5 +1,6 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::hash::Hash;
+use std::thread::available_parallelism;
 use tokio::sync::mpsc;
 
 use crate::{InputReader, OutputWriter};
@@ -46,8 +47,6 @@ where
     }
 }
 
-const BACKPRESSURE_THRESHOLD: usize = 16;
-
 pub fn keyed_executor<Key, In, Out, Err, F, Fut>(
     task: F,
     mut input: impl InputReader<Key, In> + Send + 'static,
@@ -60,8 +59,9 @@ pub fn keyed_executor<Key, In, Out, Err, F, Fut>(
     Fut: Future<Output = Out> + Send + 'static,
 {
     let (completed, mut completed_recv) = mpsc::unbounded_channel();
-    let mut available_workers = Vec::with_capacity(BACKPRESSURE_THRESHOLD);
-    for _ in 0..BACKPRESSURE_THRESHOLD {
+    let backpressure_threshold = available_parallelism().map_or(1, |count| count.get()) + 1;
+    let mut available_workers = Vec::with_capacity(backpressure_threshold);
+    for _ in 0..backpressure_threshold {
         available_workers.push(Worker::new(task.clone(), completed.clone(), output.clone()));
     }
     let mut waiting_for_completion = 0usize;
@@ -70,7 +70,7 @@ pub fn keyed_executor<Key, In, Out, Err, F, Fut>(
     tokio::spawn(async move {
         loop {
             tokio::select! {
-            input = input.read(), if waiting_for_completion < BACKPRESSURE_THRESHOLD && !available_workers.is_empty() => {
+            input = input.read(), if waiting_for_completion < backpressure_threshold && !available_workers.is_empty() => {
                 let Some((key, input)) = input else {
                     break;
                 };
