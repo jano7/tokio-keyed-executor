@@ -2,26 +2,29 @@ use std::future::ready;
 use tokio::sync::mpsc::{self, error::SendError};
 
 pub trait InputReader<Key, In> {
-    fn read(&mut self) -> impl Future<Output = Option<(Key, In)>>;
+    fn read(&mut self) -> impl Future<Output = Option<(Key, In)>> + Send;
 }
 
-impl<Key, In> InputReader<Key, In> for mpsc::Receiver<(Key, In)> {
+impl<Key: Send, In: Send> InputReader<Key, In> for mpsc::Receiver<(Key, In)> {
     fn read(&mut self) -> impl Future<Output = Option<(Key, In)>> {
         self.recv()
     }
 }
 
-impl<Key, In> InputReader<Key, In> for mpsc::UnboundedReceiver<(Key, In)> {
+impl<Key: Send, In: Send> InputReader<Key, In> for mpsc::UnboundedReceiver<(Key, In)> {
     fn read(&mut self) -> impl Future<Output = Option<(Key, In)>> {
         self.recv()
     }
 }
 
 pub trait OutputWriter<Key, Out, Err> {
-    fn write(&mut self, out: Result<(Key, Out), String>) -> impl Future<Output = Result<(), Err>>;
+    fn write(
+        &mut self,
+        out: Result<(Key, Out), String>,
+    ) -> impl Future<Output = Result<(), Err>> + Send;
 }
 
-impl<Key, Out> OutputWriter<Key, Out, SendError<Result<(Key, Out), String>>>
+impl<Key: Send, Out: Send> OutputWriter<Key, Out, SendError<Result<(Key, Out), String>>>
     for mpsc::Sender<Result<(Key, Out), String>>
 {
     fn write(
@@ -32,7 +35,7 @@ impl<Key, Out> OutputWriter<Key, Out, SendError<Result<(Key, Out), String>>>
     }
 }
 
-impl<Key, Out> OutputWriter<Key, Out, SendError<Result<(Key, Out), String>>>
+impl<Key: Send, Out: Send> OutputWriter<Key, Out, SendError<Result<(Key, Out), String>>>
     for mpsc::UnboundedSender<Result<(Key, Out), String>>
 {
     fn write(
@@ -43,17 +46,21 @@ impl<Key, Out> OutputWriter<Key, Out, SendError<Result<(Key, Out), String>>>
     }
 }
 
-// impl<Key, Out> OutputWriter<Key, Out, String>
-//     for oneshot::Sender<String>
-// {
-//     fn write(
-//         &mut self,
-//         out: Result<(Key, Out), String>,
-//     ) -> impl Future<Output = Result<(), String>> {
-//         if let Err(err) = out {
-//             ready(self.send(err))
-//         } else {
-//             ready(Ok(()))
-//         }
-//     }
-// }
+impl<Key, Out> OutputWriter<Key, Out, String> for mpsc::UnboundedSender<String> {
+    fn write(
+        &mut self,
+        out: Result<(Key, Out), String>,
+    ) -> impl Future<Output = Result<(), String>> {
+        if let Err(err) = out {
+            ready(self.send(err).map_err(|err| err.to_string()))
+        } else {
+            ready(Ok(()))
+        }
+    }
+}
+
+impl<Key, Out> OutputWriter<Key, Out, String> for () {
+    fn write(&mut self, _: Result<(Key, Out), String>) -> impl Future<Output = Result<(), String>> {
+        ready(Ok(()))
+    }
+}

@@ -2,6 +2,8 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::hash::Hash;
 use tokio::sync::mpsc;
 
+use crate::{InputReader, OutputWriter};
+
 struct Worker<Key, In> {
     sender: mpsc::UnboundedSender<(Key, In)>,
     queued: u32,
@@ -12,10 +14,10 @@ where
     Key: Clone + Send + 'static,
     In: Send + 'static,
 {
-    fn new<Out, F, Fut>(
+    fn new<Out, Err, F, Fut>(
         task: F,
         completed: mpsc::UnboundedSender<Key>,
-        output: mpsc::Sender<(Key, Out)>,
+        mut output: impl OutputWriter<Key, Out, Err> + Send + 'static,
     ) -> Self
     where
         F: Fn(Key, In) -> Fut + Send + 'static,
@@ -26,7 +28,7 @@ where
         tokio::spawn(async move {
             while let Some((key, input)) = receiver.recv().await {
                 let out = (task)(key.clone(), input).await;
-                let _ = output.send((key.clone(), out)).await;
+                let _ = output.write(Ok((key.clone(), out))).await;
                 let _ = completed.send(key);
             }
         });
@@ -44,50 +46,23 @@ where
     }
 }
 
-#[derive(Clone)]
-pub struct KeyedSender<Key, In> {
-    input: mpsc::Sender<(Key, In)>,
-}
-
-impl<Key, In> KeyedSender<Key, In> {
-    pub async fn send(&self, key: Key, value: In) {
-        let _ = self.input.send((key, value)).await;
-    }
-}
-
-pub struct CompletionReceiver<Key, Out> {
-    output: mpsc::Receiver<(Key, Out)>,
-}
-
-impl<Key, Out> CompletionReceiver<Key, Out> {
-    pub async fn recv(&mut self) -> (Key, Out) {
-        self.output.recv().await.unwrap()
-    }
-}
-
 const BACKPRESSURE_THRESHOLD: usize = 16;
 
-// TODO change to input reader/output writer
-pub fn keyed_executor<Key, In, Out, F, Fut>(
+pub fn keyed_executor<Key, In, Out, Err, F, Fut>(
     task: F,
-) -> (KeyedSender<Key, In>, CompletionReceiver<Key, Out>)
-where
+    mut input: impl InputReader<Key, In> + Send + 'static,
+    output: impl OutputWriter<Key, Out, Err> + Clone + Send + 'static,
+) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
     Out: Send + 'static,
     F: Fn(Key, In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Out> + Send + 'static,
 {
-    let (input, mut input_recv) = mpsc::channel::<(Key, In)>(BACKPRESSURE_THRESHOLD);
-    let (output_sender, output) = mpsc::channel(BACKPRESSURE_THRESHOLD);
     let (completed, mut completed_recv) = mpsc::unbounded_channel();
     let mut available_workers = Vec::with_capacity(BACKPRESSURE_THRESHOLD);
     for _ in 0..BACKPRESSURE_THRESHOLD {
-        available_workers.push(Worker::new(
-            task.clone(),
-            completed.clone(),
-            output_sender.clone(),
-        ));
+        available_workers.push(Worker::new(task.clone(), completed.clone(), output.clone()));
     }
     let mut waiting_for_completion = 0usize;
     let mut active_workers = HashMap::<Key, Worker<Key, In>>::new();
@@ -95,24 +70,24 @@ where
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                input = input_recv.recv(), if waiting_for_completion < BACKPRESSURE_THRESHOLD && !available_workers.is_empty() => {
-                    let Some((key, input)) = input else {
-                        break;
-                    };
-                    match active_workers.entry(key.clone()) {
-                        Entry::Occupied(mut occupied_entry) => {
-                            occupied_entry.get_mut().send(key, input);
-                        },
-                        Entry::Vacant(vacant_entry) => {
-                            if let Some(mut worker) = available_workers.pop() {
-                                worker.send(key, input);
-                                vacant_entry.insert(worker);
-                            }
-                        },
-                    }
-                    waiting_for_completion = waiting_for_completion.saturating_add(1);
-                },
-                Some(key) = completed_recv.recv() => {
+            input = input.read(), if waiting_for_completion < BACKPRESSURE_THRESHOLD && !available_workers.is_empty() => {
+                let Some((key, input)) = input else {
+                    break;
+                };
+                match active_workers.entry(key.clone()) {
+                    Entry::Occupied(mut occupied_entry) => {
+                        occupied_entry.get_mut().send(key, input);
+                    },
+                    Entry::Vacant(vacant_entry) => {
+                        if let Some(mut worker) = available_workers.pop() {
+                            worker.send(key, input);
+                            vacant_entry.insert(worker);
+                        }
+                    },
+                }
+                waiting_for_completion = waiting_for_completion.saturating_add(1);
+            },
+            Some(key) = completed_recv.recv() => {
                     waiting_for_completion = waiting_for_completion.saturating_sub(1);
                     if let Some(worker) = active_workers.get_mut(&key) && worker.completed()
                         && let Some(worker) = active_workers.remove(&key) {
@@ -122,8 +97,6 @@ where
             }
         }
     });
-
-    (KeyedSender { input }, CompletionReceiver { output })
 }
 
 #[cfg(test)]
@@ -133,38 +106,43 @@ mod tests {
     use confluent_kafka::consumer::{Consumer, ConsumerConfig, KafkaConsumer};
     use std::collections::HashMap;
     use std::time::Duration;
+    use tokio::sync::mpsc;
     use tokio::time::timeout;
 
     #[tokio::test]
     async fn returns_task_result_with_original_key() {
         // Given: an executor that doubles its input
-        let (sender, mut receiver) = keyed_executor(|_, value: u32| async move { value * 2 });
+        let (sender, input) = mpsc::channel(1);
+        let (output, mut receiver) = mpsc::channel(1);
+        keyed_executor(|_, value: u32| async move { value * 2 }, input, output);
 
         // When: a value is sent with a key
-        sender.send("task", 21).await;
+        sender.send(("task", 21)).await.unwrap();
 
         // Then: the result contains the original key and the doubled value
         let result = timeout(Duration::from_secs(1), receiver.recv())
             .await
             .expect("task must complete within one second");
-        assert_eq!(result, ("task", 42));
+        assert_eq!(result, Some(Ok(("task", 42))));
     }
 
     #[tokio::test]
     async fn returns_task_results_with_multiple_keys() {
         // Given: an executor that doubles its input
-        let (sender, mut receiver) = keyed_executor(|_, value: u32| async move { value * 2 });
+        let (sender, input) = mpsc::unbounded_channel();
+        let (output, mut receiver) = mpsc::channel(1);
+        keyed_executor(|_, value: u32| async move { value * 2 }, input, output);
 
         // When: values are sent with three different keys
-        sender.send("first", 10).await;
-        sender.send("second", 20).await;
-        sender.send("third", 30).await;
+        sender.send(("first", 10)).unwrap();
+        sender.send(("second", 20)).unwrap();
+        sender.send(("third", 30)).unwrap();
 
         // Then: each result contains its original key and doubled value in any order
         let mut results = timeout(Duration::from_secs(1), async {
             let mut results = Vec::new();
             for _ in 0..3 {
-                results.push(receiver.recv().await);
+                results.push(receiver.recv().await.unwrap().unwrap());
             }
             results
         })
@@ -177,7 +155,9 @@ mod tests {
     #[tokio::test]
     async fn returns_multiple_values_per_key_in_submission_order() {
         // Given: an executor that doubles its input
-        let (sender, mut receiver) = keyed_executor(|_, value: u32| async move { value * 2 });
+        let (sender, input) = mpsc::channel(1);
+        let (output, mut receiver) = mpsc::unbounded_channel::<Result<_, String>>();
+        keyed_executor(|_, value: u32| async move { value * 2 }, input, output);
         let inputs = [
             ("first", 3),
             ("second", 20),
@@ -192,14 +172,14 @@ mod tests {
 
         // When: three values are sent for each key with other keys between them
         for (key, value) in inputs {
-            sender.send(key, value).await;
+            sender.send((key, value)).await.unwrap();
         }
 
         // Then: each key has all doubled values in submission order
         let results = timeout(Duration::from_secs(1), async {
             let mut results = HashMap::<_, Vec<_>>::new();
             for _ in 0..inputs.len() {
-                let (key, value) = receiver.recv().await;
+                let (key, value) = receiver.recv().await.unwrap().unwrap();
                 results.entry(key).or_default().push(value);
             }
             results
