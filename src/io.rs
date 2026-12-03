@@ -38,21 +38,18 @@ impl<Out: Send, Err: Send> OutputWriter<Out, Err> for broadcast::Sender<Result<O
     }
 }
 
-// impl<Key, Out> OutputWriter<Key, Out, String> for mpsc::UnboundedSender<String> {
-//     fn write(
-//         &mut self,
-//         out: Result<(Key, Out), String>,
-//     ) -> impl Future<Output = Result<(), String>> {
+pub type ErrorWriter<Err> = mpsc::UnboundedSender<Err>;
+
+// impl<Out: Send, Err: Send> OutputWriter<Out, Err> for ErrorWriter<Err> {
+//     async fn write(&mut self, out: Result<Out, Err>) {
 //         if let Err(err) = out {
-//             ready(self.send(err).map_err(|err| err.to_string()))
-//         } else {
-//             ready(Ok(()))
+//             let _ = self.send(err); // OK to ignore the error; the channel is either closed or dropped
 //         }
 //     }
 // }
 
-// impl<Key, Out> OutputWriter<Key, Out, String> for () {
-//     fn write(&mut self, _: Result<(Key, Out), String>) -> impl Future<Output = Result<(), String>> {
-//         ready(Ok(()))
-//     }
-// }
+pub struct Drain;
+
+impl<Out: Send, Err: Send> OutputWriter<Out, Err> for Drain {
+    async fn write(&mut self, _: Result<Out, Err>) {}
+}
