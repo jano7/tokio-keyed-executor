@@ -1,13 +1,13 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::hash::Hash;
-use std::thread::available_parallelism;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use crate::{InputReader, OutputWriter};
 
 struct Worker<Key, In> {
     sender: mpsc::UnboundedSender<(Key, In)>,
-    queued: u32,
+    queued: usize,
 }
 
 impl<Key, In> Worker<Key, In>
@@ -49,7 +49,7 @@ where
 
 pub fn keyed_executor<Key, In, Out, Err, F, Fut>(
     task: F,
-    mut input: impl InputReader<Key, In> + Send + 'static,
+    input: impl InputReader<Key, In> + Send + 'static,
     output: impl OutputWriter<Key, Out, Err> + Clone + Send + 'static,
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
@@ -58,10 +58,26 @@ pub fn keyed_executor<Key, In, Out, Err, F, Fut>(
     F: Fn(Key, In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Out> + Send + 'static,
 {
+    let max_in_flight = Handle::current().metrics().num_workers();
+    keyed_executor_with_max_in_flight(task, input, output, max_in_flight);
+}
+
+pub fn keyed_executor_with_max_in_flight<Key, In, Out, Err, F, Fut>(
+    task: F,
+    mut input: impl InputReader<Key, In> + Send + 'static,
+    output: impl OutputWriter<Key, Out, Err> + Clone + Send + 'static,
+    max_in_flight: usize,
+) where
+    Key: Clone + Hash + Eq + Send + 'static,
+    In: Send + 'static,
+    Out: Send + 'static,
+    F: Fn(Key, In) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Out> + Send + 'static,
+{
+    let max_in_flight = max_in_flight.max(2);
     let (completed, mut completed_recv) = mpsc::unbounded_channel();
-    let backpressure_threshold = available_parallelism().map_or(1, |count| count.get()) + 1;
-    let mut available_workers = Vec::with_capacity(backpressure_threshold);
-    for _ in 0..backpressure_threshold {
+    let mut available_workers = Vec::with_capacity(max_in_flight);
+    for _ in 0..max_in_flight {
         available_workers.push(Worker::new(task.clone(), completed.clone(), output.clone()));
     }
     let mut waiting_for_completion = 0usize;
@@ -70,7 +86,7 @@ pub fn keyed_executor<Key, In, Out, Err, F, Fut>(
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                input = input.read(), if waiting_for_completion < backpressure_threshold && !available_workers.is_empty() => {
+                input = input.read(), if waiting_for_completion < max_in_flight && !available_workers.is_empty() => {
                     let Some((key, input)) = input else {
                         break;
                     };
@@ -101,13 +117,115 @@ pub fn keyed_executor<Key, In, Out, Err, F, Fut>(
 
 #[cfg(test)]
 mod tests {
-    use super::keyed_executor;
+    use super::{keyed_executor, keyed_executor_with_max_in_flight};
     use confluent_kafka::common::serialization::StringDeserializer;
     use confluent_kafka::consumer::{Consumer, ConsumerConfig, KafkaConsumer};
     use std::collections::HashMap;
     use std::time::Duration;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn limits_unfinished_items_separately_for_each_key() {
+        // Given room for two unfinished items per key and three active keys
+        let (sender, input) = mpsc::unbounded_channel();
+        let (output, mut results) = mpsc::unbounded_channel();
+        keyed_executor_with_max_in_flight(
+            |_, (value, gate): (u32, Option<oneshot::Receiver<()>>)| async move {
+                if let Some(gate) = gate {
+                    gate.await.unwrap();
+                }
+                value
+            },
+            input,
+            output,
+            3,
+        );
+
+        // When the first item for key A waits and three items arrive for that key
+        let (release, gate) = oneshot::channel();
+        sender.send(('A', (1, Some(gate)))).unwrap();
+        for (key, value) in [('A', 2), ('B', 1), ('A', 3), ('C', 1)] {
+            sender.send((key, (value, None))).unwrap();
+        }
+        drop(sender);
+
+        // Then B can finish, but input after the third A must wait for capacity
+        assert_eq!(
+            timeout(Duration::from_secs(1), results.recv())
+                .await
+                .unwrap(),
+            Some(Ok(('B', 1)))
+        );
+        assert!(
+            timeout(Duration::from_millis(20), results.recv())
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        let mut remaining = Vec::new();
+        timeout(Duration::from_secs(1), async {
+            while let Some(result) = results.recv().await {
+                remaining.push(result.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        let (a, c): (Vec<_>, Vec<_>) = remaining.into_iter().partition(|(key, _)| *key == 'A');
+        assert_eq!(a, [('A', 1), ('A', 2), ('A', 3)]);
+        assert_eq!(c, [('C', 1)]);
+    }
+
+    #[tokio::test]
+    async fn waits_for_an_active_key_to_finish_before_starting_a_third_key() {
+        // Given room for one item per key and two active keys
+        let (sender, input) = mpsc::unbounded_channel();
+        let (started, mut starts) = mpsc::unbounded_channel();
+        keyed_executor_with_max_in_flight(
+            move |key, gate: oneshot::Receiver<()>| {
+                let started = started.clone();
+                async move {
+                    started.send(key).unwrap();
+                    gate.await.unwrap();
+                }
+            },
+            input,
+            (),
+            2,
+        );
+
+        // When three different keys arrive and each task waits for release
+        let mut releases = Vec::new();
+        for key in 1..=3 {
+            let (release, gate) = oneshot::channel();
+            releases.push(release);
+            sender.send((key, gate)).unwrap();
+        }
+
+        // Then the first two keys can start, and the third starts when one finishes
+        let mut first = timeout(Duration::from_secs(1), async {
+            [starts.recv().await.unwrap(), starts.recv().await.unwrap()]
+        })
+        .await
+        .unwrap();
+        first.sort_unstable();
+        assert_eq!(first, [1, 2]);
+        assert!(
+            timeout(Duration::from_millis(20), starts.recv())
+                .await
+                .is_err()
+        );
+        releases.remove(0).send(()).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), starts.recv())
+                .await
+                .unwrap(),
+            Some(3)
+        );
+        for release in releases {
+            release.send(()).unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn returns_task_result_with_original_key() {
