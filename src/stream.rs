@@ -1,7 +1,8 @@
-use crate::{InputReader, keyed_executor};
+use crate::{InputReader, keyed_executor_with_max_in_flight};
 use futures_util::{Stream, StreamExt, stream::poll_fn};
 use std::hash::Hash;
 use std::pin::Pin;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 struct StreamInput<S, T> {
@@ -37,7 +38,25 @@ const OUTPUT_BUFFER_SIZE: usize = 16;
 pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
     fn keyed_map<F, Fut, Out, Err>(
         self,
-        task: F,
+        f: F,
+    ) -> impl Stream<Item = Result<Out, Err>> + Unpin + Send
+    where
+        Self: Send + 'static,
+        Key: Clone + Eq + Hash + Send + 'static,
+        In: Send + 'static,
+        Out: Send + 'static,
+        Err: Send + 'static,
+        F: Fn(Key, In) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<Out, Err>> + Send + 'static,
+    {
+        let max_in_flight = Handle::current().metrics().num_workers();
+        self.keyed_map_with_max_in_flight(f, max_in_flight)
+    }
+
+    fn keyed_map_with_max_in_flight<F, Fut, Out, Err>(
+        self,
+        f: F,
+        max_in_flight: usize,
     ) -> impl Stream<Item = Result<Out, Err>> + Unpin + Send
     where
         Self: Send + 'static,
@@ -49,10 +68,11 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let (output_writer, mut output_reader) = mpsc::channel(OUTPUT_BUFFER_SIZE);
-        keyed_executor(
-            task,
+        keyed_executor_with_max_in_flight(
+            f,
             StreamInput::new(self, output_writer.clone()),
             output_writer,
+            max_in_flight,
         );
         poll_fn(move |cx| output_reader.poll_recv(cx))
     }

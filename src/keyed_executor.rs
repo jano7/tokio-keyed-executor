@@ -15,13 +15,13 @@ where
     Key: Clone + Send + 'static,
     In: Send + 'static,
 {
-    fn new<Out, Err, F, Fut>(
-        task: F,
+    fn new<Out, Err, Task, Fut>(
+        task: Task,
         completed: mpsc::UnboundedSender<Key>,
         mut output: impl OutputWriter<Out, Err> + Send + 'static,
     ) -> Self
     where
-        F: Fn(Key, In) -> Fut + Send + 'static,
+        Task: Fn(Key, In) -> Fut + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let (sender, mut receiver) = mpsc::unbounded_channel::<(Key, In)>();
@@ -46,29 +46,29 @@ where
     }
 }
 
-pub fn keyed_executor<Key, In, Out, Err, F, Fut>(
-    task: F,
+pub fn keyed_executor<Key, In, Out, Err, Task, Fut>(
+    task: Task,
     input: impl InputReader<Key, In> + Send + 'static,
     output: impl OutputWriter<Out, Err> + Clone + Send + 'static,
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
-    F: Fn(Key, In) -> Fut + Clone + Send + 'static,
+    Task: Fn(Key, In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
     let max_in_flight = Handle::current().metrics().num_workers();
     keyed_executor_with_max_in_flight(task, input, output, max_in_flight);
 }
 
-pub fn keyed_executor_with_max_in_flight<Key, In, Out, Err, F, Fut>(
-    task: F,
+pub fn keyed_executor_with_max_in_flight<Key, In, Out, Err, Task, Fut>(
+    task: Task,
     mut input: impl InputReader<Key, In> + Send + 'static,
     output: impl OutputWriter<Out, Err> + Clone + Send + 'static,
     max_in_flight: usize,
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
-    F: Fn(Key, In) -> Fut + Clone + Send + 'static,
+    Task: Fn(Key, In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
     let max_in_flight = max_in_flight.max(2);
