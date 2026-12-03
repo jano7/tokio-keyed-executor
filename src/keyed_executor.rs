@@ -12,7 +12,7 @@ struct Worker<Key, In> {
 
 impl<Key, In> Worker<Key, In>
 where
-    Key: Clone + Send + 'static,
+    Key: Send + 'static,
     In: Send + 'static,
 {
     fn new<Out, Err, Task, Fut>(
@@ -21,13 +21,13 @@ where
         mut output: impl OutputWriter<Out, Err> + Send + 'static,
     ) -> Self
     where
-        Task: Fn(Key, In) -> Fut + Send + 'static,
+        Task: Fn(In) -> Fut + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let (sender, mut receiver) = mpsc::unbounded_channel::<(Key, In)>();
         tokio::spawn(async move {
             while let Some((key, input)) = receiver.recv().await {
-                let out = (task)(key.clone(), input).await;
+                let out = task(input).await;
                 output.write(out).await;
                 let _ = completed.send(key); // OK to ignore the error; the channel is either closed or dropped
             }
@@ -53,7 +53,7 @@ pub fn keyed_executor<Key, In, Out, Err, Task, Fut>(
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
-    Task: Fn(Key, In) -> Fut + Clone + Send + 'static,
+    Task: Fn(In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
     let max_in_flight = Handle::current().metrics().num_workers();
@@ -68,7 +68,7 @@ pub fn keyed_executor_with_max_in_flight<Key, In, Out, Err, Task, Fut>(
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
-    Task: Fn(Key, In) -> Fut + Clone + Send + 'static,
+    Task: Fn(In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
     let max_in_flight = max_in_flight.max(2);
@@ -128,11 +128,11 @@ mod tests {
         let (sender, input) = mpsc::unbounded_channel();
         let (output, mut results) = mpsc::unbounded_channel();
         keyed_executor_with_max_in_flight(
-            |key, (value, gate): (u32, Option<oneshot::Receiver<()>>)| async move {
+            |(value, gate): (u32, Option<oneshot::Receiver<()>>)| async move {
                 if let Some(gate) = gate {
                     gate.await.unwrap();
                 }
-                Ok::<_, ()>((key, value))
+                Ok::<_, ()>(value)
             },
             input,
             output,
@@ -142,7 +142,7 @@ mod tests {
         // When the first item for key A waits and three items arrive for that key
         let (release, gate) = oneshot::channel();
         sender.send(('A', (1, Some(gate)))).unwrap();
-        for (key, value) in [('A', 2), ('B', 1), ('A', 3), ('C', 1)] {
+        for (key, value) in [('A', 2), ('B', 4), ('A', 3), ('C', 5)] {
             sender.send((key, (value, None))).unwrap();
         }
         drop(sender);
@@ -152,7 +152,7 @@ mod tests {
             timeout(Duration::from_secs(1), results.recv())
                 .await
                 .unwrap(),
-            Some(Ok(('B', 1)))
+            Some(Ok(4))
         );
         assert!(
             timeout(Duration::from_millis(20), results.recv())
@@ -168,9 +168,9 @@ mod tests {
         })
         .await
         .unwrap();
-        let (a, c): (Vec<_>, Vec<_>) = remaining.into_iter().partition(|(key, _)| *key == 'A');
-        assert_eq!(a, [('A', 1), ('A', 2), ('A', 3)]);
-        assert_eq!(c, [('C', 1)]);
+        let (a, c): (Vec<_>, Vec<_>) = remaining.into_iter().partition(|value| *value != 5);
+        assert_eq!(a, [1, 2, 3]);
+        assert_eq!(c, [5]);
     }
 
     #[tokio::test]
@@ -180,10 +180,10 @@ mod tests {
         let (started, mut starts) = mpsc::unbounded_channel();
         let (output, _results) = mpsc::unbounded_channel();
         keyed_executor_with_max_in_flight(
-            move |key, gate: oneshot::Receiver<()>| {
+            move |(id, gate): (u32, oneshot::Receiver<()>)| {
                 let started = started.clone();
                 async move {
-                    started.send(key).unwrap();
+                    started.send(id).unwrap();
                     gate.await
                 }
             },
@@ -197,7 +197,7 @@ mod tests {
         for key in 1..=3 {
             let (release, gate) = oneshot::channel();
             releases.push(release);
-            sender.send((key, gate)).unwrap();
+            sender.send((key, (key, gate))).unwrap();
         }
 
         // Then the first two keys can start, and the third starts when one finishes
@@ -231,7 +231,7 @@ mod tests {
         let (sender, input) = mpsc::channel(1);
         let (output, mut receiver) = mpsc::channel(1);
         keyed_executor(
-            |_, value: u32| async move { value.checked_mul(2).ok_or(value) },
+            |value: u32| async move { value.checked_mul(2).ok_or(value) },
             input,
             output,
         );
@@ -255,7 +255,7 @@ mod tests {
         let (sender, input) = mpsc::unbounded_channel();
         let (output, mut receiver) = mpsc::channel(1);
         keyed_executor(
-            |_, value: u32| async move { Ok::<_, ()>(value * 2) },
+            |value: u32| async move { Ok::<_, ()>(value * 2) },
             input,
             output,
         );
@@ -284,11 +284,7 @@ mod tests {
         // Given: an executor that doubles its input
         let (sender, input) = mpsc::channel(1);
         let (output, mut receiver) = mpsc::unbounded_channel::<Result<_, String>>();
-        keyed_executor(
-            |key, value: u32| async move { Ok((key, value * 2)) },
-            input,
-            output,
-        );
+        keyed_executor(|value: u32| async move { Ok(value * 2) }, input, output);
         let inputs = [
             ("first", 3),
             ("second", 20),
@@ -310,7 +306,12 @@ mod tests {
         let results = timeout(Duration::from_secs(1), async {
             let mut results = HashMap::<_, Vec<_>>::new();
             for _ in 0..inputs.len() {
-                let (key, value) = receiver.recv().await.unwrap().unwrap();
+                let value = receiver.recv().await.unwrap().unwrap();
+                let (key, _) = inputs
+                    .iter()
+                    .copied()
+                    .find(|(_, input)| input * 2 == value)
+                    .unwrap();
                 results.entry(key).or_default().push(value);
             }
             results

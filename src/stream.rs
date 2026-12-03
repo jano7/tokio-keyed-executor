@@ -46,7 +46,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         In: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: Fn(Key, In) -> Fut + Clone + Send + 'static,
+        F: Fn(In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let max_in_flight = Handle::current().metrics().num_workers();
@@ -64,7 +64,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         In: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: Fn(Key, In) -> Fut + Clone + Send + 'static,
+        F: Fn(In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let (output_writer, mut output_reader) = mpsc::channel(OUTPUT_BUFFER_SIZE);
@@ -93,15 +93,15 @@ mod tests {
         // Given a first task that waits for a task with a different key
         let ready = std::sync::Arc::new(Notify::new());
         let input = iter([("a", 1), ("b", 2), ("a", 3)]).then(|pair| async move { pair });
-        let mapped = input.keyed_map(move |key, value| {
+        let mapped = input.keyed_map(move |value| {
             let ready = ready.clone();
             async move {
-                match (key, value) {
-                    ("a", 1) => ready.notified().await,
-                    ("b", 2) => ready.notify_one(),
+                match value {
+                    1 => ready.notified().await,
+                    2 => ready.notify_one(),
                     _ => {}
                 }
-                Ok::<_, ()>((key, value * 2))
+                Ok::<_, ()>(value * 2)
             }
         });
 
@@ -114,9 +114,9 @@ mod tests {
         let (a, b): (Vec<_>, Vec<_>) = results
             .into_iter()
             .map(Result::unwrap)
-            .partition(|p| p.0 == "a");
-        assert_eq!(a, [("a", 2), ("a", 6)]);
-        assert_eq!(b, [("b", 4)]);
+            .partition(|value| *value != 4);
+        assert_eq!(a, [2, 6]);
+        assert_eq!(b, [4]);
     }
 
     #[tokio::test]
@@ -124,7 +124,7 @@ mod tests {
         // Given an open source that has produced one result
         let (sender, input) = mpsc::channel(1);
         let mut mapped =
-            ReceiverStream::new(input).keyed_map(|_, value| std::future::ready(Ok::<_, ()>(value)));
+            ReceiverStream::new(input).keyed_map(|value| std::future::ready(Ok::<_, ()>(value)));
         sender.send(("a", 1)).await.unwrap();
         assert_eq!(mapped.next().await, Some(Ok(1)));
 
