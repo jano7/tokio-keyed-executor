@@ -33,17 +33,18 @@ where
 }
 
 pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
-    fn keyed_map<F, Fut, Out>(
+    fn keyed_map<F, Fut, Out, Err>(
         self,
         task: F,
-    ) -> impl Stream<Item = Result<(Key, Out), String>> + Unpin + Send
+    ) -> impl Stream<Item = Result<Out, Err>> + Unpin + Send
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
         In: Send + 'static,
         Out: Send + 'static,
+        Err: Send + 'static,
         F: Fn(Key, In) -> Fut + Clone + Send + 'static,
-        Fut: Future<Output = Out> + Send + 'static,
+        Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let (output, mut output_writer) = mpsc::channel(16);
         keyed_executor(task, StreamInput::new(self, output.clone()), output);
@@ -74,7 +75,7 @@ mod tests {
                     ("b", 2) => ready.notify_one(),
                     _ => {}
                 }
-                value * 2
+                Ok::<_, ()>((key, value * 2))
             }
         });
 
@@ -96,9 +97,10 @@ mod tests {
     async fn dropping_the_mapped_stream_releases_an_idle_source() {
         // Given an open source that has produced one result
         let (sender, input) = mpsc::channel(1);
-        let mut mapped = ReceiverStream::new(input).keyed_map(|_, value| std::future::ready(value));
+        let mut mapped =
+            ReceiverStream::new(input).keyed_map(|_, value| std::future::ready(Ok::<_, ()>(value)));
         sender.send(("a", 1)).await.unwrap();
-        assert_eq!(mapped.next().await, Some(Ok(("a", 1))));
+        assert_eq!(mapped.next().await, Some(Ok(1)));
 
         // When the consumer drops the mapped stream while the source is idle
         drop(mapped);

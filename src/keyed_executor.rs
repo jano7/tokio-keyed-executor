@@ -18,18 +18,17 @@ where
     fn new<Out, Err, F, Fut>(
         task: F,
         completed: mpsc::UnboundedSender<Key>,
-        mut output: impl OutputWriter<Key, Out, Err> + Send + 'static,
+        mut output: impl OutputWriter<Out, Err> + Send + 'static,
     ) -> Self
     where
         F: Fn(Key, In) -> Fut + Send + 'static,
-        Fut: Future<Output = Out> + Send + 'static,
-        Out: Send + 'static,
+        Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let (sender, mut receiver) = mpsc::unbounded_channel::<(Key, In)>();
         tokio::spawn(async move {
             while let Some((key, input)) = receiver.recv().await {
                 let out = (task)(key.clone(), input).await;
-                let _ = output.write(Ok((key.clone(), out))).await;
+                output.write(out).await;
                 let _ = completed.send(key); // OK to ignore the error; the channel is either closed or dropped
             }
         });
@@ -50,13 +49,12 @@ where
 pub fn keyed_executor<Key, In, Out, Err, F, Fut>(
     task: F,
     input: impl InputReader<Key, In> + Send + 'static,
-    output: impl OutputWriter<Key, Out, Err> + Clone + Send + 'static,
+    output: impl OutputWriter<Out, Err> + Clone + Send + 'static,
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
-    Out: Send + 'static,
     F: Fn(Key, In) -> Fut + Clone + Send + 'static,
-    Fut: Future<Output = Out> + Send + 'static,
+    Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
     let max_in_flight = Handle::current().metrics().num_workers();
     keyed_executor_with_max_in_flight(task, input, output, max_in_flight);
@@ -65,14 +63,13 @@ pub fn keyed_executor<Key, In, Out, Err, F, Fut>(
 pub fn keyed_executor_with_max_in_flight<Key, In, Out, Err, F, Fut>(
     task: F,
     mut input: impl InputReader<Key, In> + Send + 'static,
-    output: impl OutputWriter<Key, Out, Err> + Clone + Send + 'static,
+    output: impl OutputWriter<Out, Err> + Clone + Send + 'static,
     max_in_flight: usize,
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
-    Out: Send + 'static,
     F: Fn(Key, In) -> Fut + Clone + Send + 'static,
-    Fut: Future<Output = Out> + Send + 'static,
+    Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
     let max_in_flight = max_in_flight.max(2);
     let (completed, mut completed_recv) = mpsc::unbounded_channel();
@@ -126,16 +123,16 @@ mod tests {
     use tokio::time::timeout;
 
     #[tokio::test]
-    async fn limits_unfinished_items_separately_for_each_key() {
-        // Given room for two unfinished items per key and three active keys
+    async fn limits_unfinished_items_across_keys() {
+        // Given room for three unfinished items across all keys
         let (sender, input) = mpsc::unbounded_channel();
         let (output, mut results) = mpsc::unbounded_channel();
         keyed_executor_with_max_in_flight(
-            |_, (value, gate): (u32, Option<oneshot::Receiver<()>>)| async move {
+            |key, (value, gate): (u32, Option<oneshot::Receiver<()>>)| async move {
                 if let Some(gate) = gate {
                     gate.await.unwrap();
                 }
-                value
+                Ok::<_, ()>((key, value))
             },
             input,
             output,
@@ -178,19 +175,20 @@ mod tests {
 
     #[tokio::test]
     async fn waits_for_an_active_key_to_finish_before_starting_a_third_key() {
-        // Given room for one item per key and two active keys
+        // Given room for two unfinished items
         let (sender, input) = mpsc::unbounded_channel();
         let (started, mut starts) = mpsc::unbounded_channel();
+        let (output, _results) = mpsc::unbounded_channel();
         keyed_executor_with_max_in_flight(
             move |key, gate: oneshot::Receiver<()>| {
                 let started = started.clone();
                 async move {
                     started.send(key).unwrap();
-                    gate.await.unwrap();
+                    gate.await
                 }
             },
             input,
-            (),
+            output,
             2,
         );
 
@@ -228,20 +226,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn returns_task_result_with_original_key() {
-        // Given: an executor that doubles its input
+    async fn returns_a_task_error_and_then_a_value_for_the_same_key() {
+        // Given a task that returns the input as an error if doubling it would overflow
         let (sender, input) = mpsc::channel(1);
         let (output, mut receiver) = mpsc::channel(1);
-        keyed_executor(|_, value: u32| async move { value * 2 }, input, output);
+        keyed_executor(
+            |_, value: u32| async move { value.checked_mul(2).ok_or(value) },
+            input,
+            output,
+        );
 
-        // When: a value is sent with a key
+        // When the first input causes an overflow and the second input is valid
+        sender.send(("task", u32::MAX)).await.unwrap();
         sender.send(("task", 21)).await.unwrap();
 
-        // Then: the result contains the original key and the doubled value
-        let result = timeout(Duration::from_secs(1), receiver.recv())
-            .await
-            .expect("task must complete within one second");
-        assert_eq!(result, Some(Ok(("task", 42))));
+        // Then the executor sends the error followed by the doubled value
+        let results = timeout(Duration::from_secs(1), async {
+            [receiver.recv().await, receiver.recv().await]
+        })
+        .await
+        .expect("both tasks must complete within one second");
+        assert_eq!(results, [Some(Err(u32::MAX)), Some(Ok(42))]);
     }
 
     #[tokio::test]
@@ -249,14 +254,18 @@ mod tests {
         // Given: an executor that doubles its input
         let (sender, input) = mpsc::unbounded_channel();
         let (output, mut receiver) = mpsc::channel(1);
-        keyed_executor(|_, value: u32| async move { value * 2 }, input, output);
+        keyed_executor(
+            |_, value: u32| async move { Ok::<_, ()>(value * 2) },
+            input,
+            output,
+        );
 
         // When: values are sent with three different keys
         sender.send(("first", 10)).unwrap();
         sender.send(("second", 20)).unwrap();
         sender.send(("third", 30)).unwrap();
 
-        // Then: each result contains its original key and doubled value in any order
+        // Then all three doubled values arrive in any order
         let mut results = timeout(Duration::from_secs(1), async {
             let mut results = Vec::new();
             for _ in 0..3 {
@@ -267,7 +276,7 @@ mod tests {
         .await
         .expect("all tasks must complete within one second");
         results.sort_unstable();
-        assert_eq!(results, vec![("first", 20), ("second", 40), ("third", 60)]);
+        assert_eq!(results, [20, 40, 60]);
     }
 
     #[tokio::test]
@@ -275,7 +284,11 @@ mod tests {
         // Given: an executor that doubles its input
         let (sender, input) = mpsc::channel(1);
         let (output, mut receiver) = mpsc::unbounded_channel::<Result<_, String>>();
-        keyed_executor(|_, value: u32| async move { value * 2 }, input, output);
+        keyed_executor(
+            |key, value: u32| async move { Ok((key, value * 2)) },
+            input,
+            output,
+        );
         let inputs = [
             ("first", 3),
             ("second", 20),
