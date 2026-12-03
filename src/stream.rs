@@ -4,24 +4,31 @@ use std::hash::Hash;
 use std::pin::Pin;
 use tokio::sync::mpsc;
 
-struct StreamInput<S> {
+struct StreamInput<S, T> {
     stream: Pin<Box<S>>,
+    output: mpsc::Sender<T>,
 }
 
-impl<S> StreamInput<S> {
-    fn new(stream: S) -> Self {
+impl<S, T> StreamInput<S, T> {
+    fn new(stream: S, output: mpsc::Sender<T>) -> Self {
         Self {
             stream: Box::pin(stream),
+            output: output.clone(),
         }
     }
 }
 
-impl<S, Key, In> InputReader<Key, In> for StreamInput<S>
+impl<S, T, Key, In> InputReader<Key, In> for StreamInput<S, T>
 where
     S: Stream<Item = (Key, In)> + Send,
+    T: Send,
 {
     async fn read(&mut self) -> Option<(Key, In)> {
-        self.stream.next().await
+        tokio::select! {
+            biased;
+            _ = self.output.closed() => None,
+            item = self.stream.next() => item,
+        }
     }
 }
 
@@ -38,10 +45,67 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         F: Fn(Key, In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Out> + Send + 'static,
     {
-        let (output, mut results) = mpsc::channel(16);
-        keyed_executor(task, StreamInput::new(self), output);
-        poll_fn(move |cx| results.poll_recv(cx))
+        let (output, mut output_writer) = mpsc::channel(16);
+        keyed_executor(task, StreamInput::new(self, output.clone()), output);
+        poll_fn(move |cx| output_writer.poll_recv(cx))
     }
 }
 
 impl<S, Key, In> KeyedStreamExt<Key, In> for S where S: Stream<Item = (Key, In)> {}
+
+#[cfg(test)]
+mod tests {
+    use super::KeyedStreamExt;
+    use std::time::Duration;
+    use tokio::sync::{Notify, mpsc};
+    use tokio::time::timeout;
+    use tokio_stream::{StreamExt, iter, wrappers::ReceiverStream};
+
+    #[tokio::test]
+    async fn maps_keys_concurrently_and_drains_each_key_in_order() {
+        // Given a first task that waits for a task with a different key
+        let ready = std::sync::Arc::new(Notify::new());
+        let input = iter([("a", 1), ("b", 2), ("a", 3)]).then(|pair| async move { pair });
+        let mapped = input.keyed_map(move |key, value| {
+            let ready = ready.clone();
+            async move {
+                match (key, value) {
+                    ("a", 1) => ready.notified().await,
+                    ("b", 2) => ready.notify_one(),
+                    _ => {}
+                }
+                value * 2
+            }
+        });
+
+        // When the consumer reads the mapped stream to its end
+        let results = timeout(Duration::from_secs(2), mapped.collect::<Vec<_>>())
+            .await
+            .unwrap();
+
+        // Then each key keeps its original order and all results arrive
+        let (a, b): (Vec<_>, Vec<_>) = results
+            .into_iter()
+            .map(Result::unwrap)
+            .partition(|p| p.0 == "a");
+        assert_eq!(a, [("a", 2), ("a", 6)]);
+        assert_eq!(b, [("b", 4)]);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_mapped_stream_releases_an_idle_source() {
+        // Given an open source that has produced one result
+        let (sender, input) = mpsc::channel(1);
+        let mut mapped = ReceiverStream::new(input).keyed_map(|_, value| std::future::ready(value));
+        sender.send(("a", 1)).await.unwrap();
+        assert_eq!(mapped.next().await, Some(Ok(("a", 1))));
+
+        // When the consumer drops the mapped stream while the source is idle
+        drop(mapped);
+
+        // Then the executor releases the source
+        timeout(Duration::from_secs(20), sender.closed())
+            .await
+            .unwrap();
+    }
+}

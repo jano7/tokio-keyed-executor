@@ -30,7 +30,7 @@ where
             while let Some((key, input)) = receiver.recv().await {
                 let out = (task)(key.clone(), input).await;
                 let _ = output.write(Ok((key.clone(), out))).await;
-                let _ = completed.send(key);
+                let _ = completed.send(key); // OK to ignore the error; the channel is either closed or dropped
             }
         });
         Self { sender, queued: 0 }
@@ -70,24 +70,24 @@ pub fn keyed_executor<Key, In, Out, Err, F, Fut>(
     tokio::spawn(async move {
         loop {
             tokio::select! {
-            input = input.read(), if waiting_for_completion < backpressure_threshold && !available_workers.is_empty() => {
-                let Some((key, input)) = input else {
-                    break;
-                };
-                match active_workers.entry(key.clone()) {
-                    Entry::Occupied(mut occupied_entry) => {
-                        occupied_entry.get_mut().send(key, input);
-                    },
-                    Entry::Vacant(vacant_entry) => {
-                        if let Some(mut worker) = available_workers.pop() {
-                            worker.send(key, input);
-                            vacant_entry.insert(worker);
-                        }
-                    },
-                }
-                waiting_for_completion = waiting_for_completion.saturating_add(1);
-            },
-            Some(key) = completed_recv.recv() => {
+                input = input.read(), if waiting_for_completion < backpressure_threshold && !available_workers.is_empty() => {
+                    let Some((key, input)) = input else {
+                        break;
+                    };
+                    match active_workers.entry(key.clone()) {
+                        Entry::Occupied(mut occupied_entry) => {
+                            occupied_entry.get_mut().send(key, input);
+                        },
+                        Entry::Vacant(vacant_entry) => {
+                            if let Some(mut worker) = available_workers.pop() {
+                                worker.send(key, input);
+                                vacant_entry.insert(worker);
+                            }
+                        },
+                    }
+                    waiting_for_completion = waiting_for_completion.saturating_add(1);
+                },
+                Some(key) = completed_recv.recv() => {
                     waiting_for_completion = waiting_for_completion.saturating_sub(1);
                     if let Some(worker) = active_workers.get_mut(&key) && worker.completed()
                         && let Some(worker) = active_workers.remove(&key) {
