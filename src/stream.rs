@@ -32,6 +32,8 @@ where
     }
 }
 
+const OUTPUT_BUFFER_SIZE: usize = 16;
+
 pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
     fn keyed_map<F, Fut, Out, Err>(
         self,
@@ -46,9 +48,13 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         F: Fn(Key, In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
-        let (output, mut output_writer) = mpsc::channel(16);
-        keyed_executor(task, StreamInput::new(self, output.clone()), output);
-        poll_fn(move |cx| output_writer.poll_recv(cx))
+        let (output_writer, mut output_reader) = mpsc::channel(OUTPUT_BUFFER_SIZE);
+        keyed_executor(
+            task,
+            StreamInput::new(self, output_writer.clone()),
+            output_writer,
+        );
+        poll_fn(move |cx| output_reader.poll_recv(cx))
     }
 }
 
