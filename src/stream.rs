@@ -1,9 +1,9 @@
 use crate::{InputReader, keyed_executor_with_max_in_flight};
-use futures_util::{Stream, StreamExt, stream::poll_fn};
 use std::hash::Hash;
 use std::pin::Pin;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 
 struct StreamInput<S, T> {
     stream: Pin<Box<S>>,
@@ -67,14 +67,14 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         F: Fn(In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
-        let (output_writer, mut output_reader) = mpsc::channel(OUTPUT_BUFFER_SIZE);
+        let (output_writer, output_reader) = mpsc::channel(OUTPUT_BUFFER_SIZE);
         keyed_executor_with_max_in_flight(
             f,
             StreamInput::new(self, output_writer.clone()),
             output_writer,
             max_in_flight,
         );
-        poll_fn(move |cx| output_reader.poll_recv(cx))
+        ReceiverStream::new(output_reader)
     }
 }
 
