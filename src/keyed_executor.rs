@@ -84,6 +84,17 @@ pub fn keyed_executor_with_max_in_flight<Key, In, Out, Err, Task, Fut>(
     tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
+                _ = output.closed() => {
+                    break;
+                }
+                Some(key) = completed_recv.recv() => {
+                    waiting_for_completion = waiting_for_completion.saturating_sub(1);
+                    if let Some(worker) = active_workers.get_mut(&key) && worker.completed()
+                        && let Some(worker) = active_workers.remove(&key) {
+                        available_workers.push(worker);
+                    }
+                },
                 input = input.read(), if waiting_for_completion < max_in_flight && !available_workers.is_empty() => {
                     let Some((key, input)) = input else {
                         break;
@@ -101,16 +112,6 @@ pub fn keyed_executor_with_max_in_flight<Key, In, Out, Err, Task, Fut>(
                     }
                     waiting_for_completion = waiting_for_completion.saturating_add(1);
                 },
-                Some(key) = completed_recv.recv() => {
-                    waiting_for_completion = waiting_for_completion.saturating_sub(1);
-                    if let Some(worker) = active_workers.get_mut(&key) && worker.completed()
-                        && let Some(worker) = active_workers.remove(&key) {
-                        available_workers.push(worker);
-                    }
-                },
-                _ = output.closed() => {
-                    break;
-                }
             }
         }
     });
