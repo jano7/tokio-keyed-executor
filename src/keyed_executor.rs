@@ -76,7 +76,7 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
     input: impl InputReader<Key, In> + Send + 'static,
     output: impl OutputWriter<Out, Err> + Send + 'static,
     max_in_flight: usize,
-    completion_timeout: Option<Duration>,
+    worker_shutdown_timeout: Option<Duration>,
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
@@ -98,6 +98,8 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
             tokio::select! {
                 biased;
                 _ = output.closed() => {
+                    // Release the input source before waiting for workers to stop.
+                    // A task may need it to release a resource before it can finish otherwise a deadlock may occur.
                     drop(reader);
                     break;
                 }
@@ -110,6 +112,8 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
                 },
                 item = async { reader.as_mut()?.read().await }, if reader.is_some() && waiting_for_completion < max_in_flight => {
                     let Some((key, input)) = item else {
+                        // Drop the reader now.
+                        // A task may need it to release a resource before it can finish otherwise a deadlock may occur.
                         reader = None;
                         continue;
                     };
@@ -128,13 +132,13 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
                 },
             }
         }
-        if let Some(completion_timeout) = completion_timeout {
+        if let Some(worker_shutdown_timeout) = worker_shutdown_timeout {
             let mut handles: Vec<_> = active_workers
                 .into_values()
                 .chain(available_workers)
                 .map(|worker| worker.handle)
                 .collect();
-            if timeout(completion_timeout, async {
+            if timeout(worker_shutdown_timeout, async {
                 for handle in &mut handles {
                     let _ = handle.await;
                 }

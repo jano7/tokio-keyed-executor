@@ -50,7 +50,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         self,
         f: F,
         max_in_flight: usize,
-        completion_timeout: Option<Duration>,
+        worker_shutdown_timeout: Option<Duration>,
     ) -> impl Stream<Item = Result<Out, Err>> + Unpin + Send
     where
         Self: Send + 'static,
@@ -67,7 +67,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
             StreamInput::new(self),
             output_writer,
             max_in_flight,
-            completion_timeout,
+            worker_shutdown_timeout,
         );
         ReceiverStream::new(output_reader)
     }
