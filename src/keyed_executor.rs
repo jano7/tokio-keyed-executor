@@ -1,11 +1,15 @@
 use crate::{InputReader, OutputWriter};
 use std::collections::{HashMap, hash_map::Entry};
 use std::hash::Hash;
+use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 struct Worker<Key, In> {
     sender: mpsc::UnboundedSender<(Key, In)>,
+    handle: JoinHandle<()>,
     queued: usize,
 }
 
@@ -24,7 +28,7 @@ where
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let (sender, mut receiver) = mpsc::unbounded_channel::<(Key, In)>();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             while let Some((key, input)) = receiver.recv().await {
                 let out = task(input).await;
                 if !output.write(out).await {
@@ -33,7 +37,11 @@ where
                 let _ = completed.send(key); // OK to ignore the error; the channel is either closed or dropped
             }
         });
-        Self { sender, queued: 0 }
+        Self {
+            sender,
+            handle,
+            queued: 0,
+        }
     }
 
     fn send(&mut self, key: Key, value: In) {
@@ -47,6 +55,7 @@ where
     }
 }
 
+/// `task` should never panic. Instead it should return an error in case of a failure.
 pub fn keyed_executor<Key, In, Out, Err, Task, Fut>(
     task: Task,
     input: impl InputReader<Key, In> + Send + 'static,
@@ -58,14 +67,16 @@ pub fn keyed_executor<Key, In, Out, Err, Task, Fut>(
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
     let max_in_flight = Handle::current().metrics().num_workers();
-    keyed_executor_with_max_in_flight(task, input, output, max_in_flight);
+    keyed_executor_with_limits(task, input, output, max_in_flight, None);
 }
 
-pub fn keyed_executor_with_max_in_flight<Key, In, Out, Err, Task, Fut>(
+/// `task` should never panic. Instead it should return an error in case of a failure.
+pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
     task: Task,
-    mut input: impl InputReader<Key, In> + Send + 'static,
+    input: impl InputReader<Key, In> + Send + 'static,
     output: impl OutputWriter<Out, Err> + Send + 'static,
     max_in_flight: usize,
+    completion_timeout: Option<Duration>,
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
@@ -80,12 +91,14 @@ pub fn keyed_executor_with_max_in_flight<Key, In, Out, Err, Task, Fut>(
     }
     let mut waiting_for_completion = 0usize;
     let mut active_workers = HashMap::<Key, Worker<Key, In>>::new();
+    let mut reader = Some(input);
 
     tokio::spawn(async move {
-        loop {
+        while reader.is_some() || waiting_for_completion > 0 {
             tokio::select! {
                 biased;
                 _ = output.closed() => {
+                    drop(reader);
                     break;
                 }
                 Some(key) = completed_recv.recv() => {
@@ -95,9 +108,10 @@ pub fn keyed_executor_with_max_in_flight<Key, In, Out, Err, Task, Fut>(
                         available_workers.push(worker);
                     }
                 },
-                input = input.read(), if waiting_for_completion < max_in_flight && !available_workers.is_empty() => {
-                    let Some((key, input)) = input else {
-                        break;
+                item = async { reader.as_mut()?.read().await }, if reader.is_some() && waiting_for_completion < max_in_flight => {
+                    let Some((key, input)) = item else {
+                        reader = None;
+                        continue;
                     };
                     match active_workers.entry(key.clone()) {
                         Entry::Occupied(mut occupied_entry) => {
@@ -114,12 +128,31 @@ pub fn keyed_executor_with_max_in_flight<Key, In, Out, Err, Task, Fut>(
                 },
             }
         }
+        if let Some(completion_timeout) = completion_timeout {
+            let mut handles: Vec<_> = active_workers
+                .into_values()
+                .chain(available_workers)
+                .map(|worker| worker.handle)
+                .collect();
+            if timeout(completion_timeout, async {
+                for handle in &mut handles {
+                    let _ = handle.await;
+                }
+            })
+            .await
+            .is_err()
+            {
+                for handle in handles {
+                    handle.abort();
+                }
+            }
+        }
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{keyed_executor, keyed_executor_with_max_in_flight};
+    use super::{keyed_executor, keyed_executor_with_limits};
     use confluent_kafka::common::serialization::StringDeserializer;
     use confluent_kafka::consumer::{Consumer, ConsumerConfig, KafkaConsumer};
     use std::collections::HashMap;
@@ -166,7 +199,7 @@ mod tests {
         // Given room for three unfinished items across all keys
         let (sender, input) = mpsc::unbounded_channel();
         let (output, mut results) = mpsc::unbounded_channel();
-        keyed_executor_with_max_in_flight(
+        keyed_executor_with_limits(
             |(value, gate): (u32, Option<oneshot::Receiver<()>>)| async move {
                 if let Some(gate) = gate {
                     gate.await.unwrap();
@@ -176,6 +209,7 @@ mod tests {
             input,
             output,
             3,
+            None,
         );
 
         // When the first item for key A waits and three items arrive for that key
@@ -218,7 +252,7 @@ mod tests {
         let (sender, input) = mpsc::unbounded_channel();
         let (started, mut starts) = mpsc::unbounded_channel();
         let (output, _results) = mpsc::unbounded_channel();
-        keyed_executor_with_max_in_flight(
+        keyed_executor_with_limits(
             move |(id, gate): (u32, oneshot::Receiver<()>)| {
                 let started = started.clone();
                 async move {
@@ -229,6 +263,7 @@ mod tests {
             input,
             output,
             2,
+            None,
         );
 
         // When three different keys arrive and each task waits for release

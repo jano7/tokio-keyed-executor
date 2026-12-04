@@ -1,6 +1,6 @@
-use crate::{InputReader, keyed_executor_with_max_in_flight};
-use std::hash::Hash;
+use crate::{InputReader, keyed_executor_with_limits};
 use std::pin::Pin;
+use std::{hash::Hash, time::Duration};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
@@ -43,13 +43,14 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let max_in_flight = Handle::current().metrics().num_workers();
-        self.keyed_map_with_max_in_flight(f, max_in_flight)
+        self.keyed_map_with_limits(f, max_in_flight, None)
     }
 
-    fn keyed_map_with_max_in_flight<F, Fut, Out, Err>(
+    fn keyed_map_with_limits<F, Fut, Out, Err>(
         self,
         f: F,
         max_in_flight: usize,
+        completion_timeout: Option<Duration>,
     ) -> impl Stream<Item = Result<Out, Err>> + Unpin + Send
     where
         Self: Send + 'static,
@@ -61,7 +62,13 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let (output_writer, output_reader) = mpsc::channel(OUTPUT_BUFFER_SIZE);
-        keyed_executor_with_max_in_flight(f, StreamInput::new(self), output_writer, max_in_flight);
+        keyed_executor_with_limits(
+            f,
+            StreamInput::new(self),
+            output_writer,
+            max_in_flight,
+            completion_timeout,
+        );
         ReceiverStream::new(output_reader)
     }
 }
@@ -72,7 +79,7 @@ impl<S, Key, In> KeyedStreamExt<Key, In> for S where S: Stream<Item = (Key, In)>
 mod tests {
     use super::KeyedStreamExt;
     use std::time::Duration;
-    use tokio::sync::{Notify, mpsc};
+    use tokio::sync::{Notify, broadcast, mpsc};
     use tokio::time::timeout;
     use tokio_stream::{StreamExt, iter, wrappers::ReceiverStream};
 
@@ -105,6 +112,20 @@ mod tests {
             .partition(|value| *value != 4);
         assert_eq!(a, [2, 6]);
         assert_eq!(b, [4]);
+    }
+
+    #[tokio::test]
+    async fn drops_the_finished_source_before_the_last_task_completes() {
+        // Given a source that owns the only sender for a broadcast channel
+        let (sender, _) = broadcast::channel::<()>(1);
+        let input = iter([()]).map(move |()| ((), sender.subscribe()));
+
+        // When the last task waits for the source to release the sender
+        let mapped = input.keyed_map(|mut receiver| async move { receiver.recv().await });
+        let results = timeout(Duration::from_secs(1), mapped.collect::<Vec<_>>()).await;
+
+        // Then the task observes the closed channel and the mapped stream ends
+        assert_eq!(results.unwrap(), [Err(broadcast::error::RecvError::Closed)]);
     }
 
     #[tokio::test]
