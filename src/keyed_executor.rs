@@ -1,9 +1,8 @@
+use crate::{InputReader, OutputWriter};
 use std::collections::{HashMap, hash_map::Entry};
 use std::hash::Hash;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
-
-use crate::{InputReader, OutputWriter};
 
 struct Worker<Key, In> {
     sender: mpsc::UnboundedSender<(Key, In)>,
@@ -28,7 +27,9 @@ where
         tokio::spawn(async move {
             while let Some((key, input)) = receiver.recv().await {
                 let out = task(input).await;
-                output.write(out).await;
+                if !output.write(out).await {
+                    break;
+                }
                 let _ = completed.send(key); // OK to ignore the error; the channel is either closed or dropped
             }
         });
@@ -49,7 +50,7 @@ where
 pub fn keyed_executor<Key, In, Out, Err, Task, Fut>(
     task: Task,
     input: impl InputReader<Key, In> + Send + 'static,
-    output: impl OutputWriter<Out, Err> + Clone + Send + 'static,
+    output: impl OutputWriter<Out, Err> + Send + 'static,
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
@@ -63,7 +64,7 @@ pub fn keyed_executor<Key, In, Out, Err, Task, Fut>(
 pub fn keyed_executor_with_max_in_flight<Key, In, Out, Err, Task, Fut>(
     task: Task,
     mut input: impl InputReader<Key, In> + Send + 'static,
-    output: impl OutputWriter<Out, Err> + Clone + Send + 'static,
+    output: impl OutputWriter<Out, Err> + Send + 'static,
     max_in_flight: usize,
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
@@ -107,6 +108,9 @@ pub fn keyed_executor_with_max_in_flight<Key, In, Out, Err, Task, Fut>(
                         available_workers.push(worker);
                     }
                 },
+                _ = output.closed() => {
+                    break;
+                }
             }
         }
     });
@@ -121,6 +125,40 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
     use tokio::time::timeout;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
+    async fn basic() {
+        let (sender, input) = mpsc::unbounded_channel();
+        let (output, mut results) = mpsc::unbounded_channel();
+        keyed_executor(
+            |value: u32| async move {
+                println!("processing {value}");
+                Ok::<_, String>(value + 1)
+            },
+            input,
+            output,
+        );
+
+        sender.send((1, 1)).unwrap();
+        sender.send((2, 2)).unwrap();
+        sender.send((1, 3)).unwrap();
+        sender.send((3, 4)).unwrap();
+        sender.send((4, 5)).unwrap();
+        sender.send((4, 6)).unwrap();
+        sender.send((2, 7)).unwrap();
+
+        // drop(sender);
+
+        let mut count = 0;
+        while let Some(Ok(value)) = results.recv().await {
+            println!("{value} processed");
+            count += 1;
+            if count == 7 {
+                drop(results);
+                return;
+            }
+        }
+    }
 
     #[tokio::test]
     async fn limits_unfinished_items_across_keys() {

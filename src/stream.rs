@@ -5,31 +5,24 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 
-struct StreamInput<S, T> {
+struct StreamInput<S> {
     stream: Pin<Box<S>>,
-    output: mpsc::Sender<T>,
 }
 
-impl<S, T> StreamInput<S, T> {
-    fn new(stream: S, output: mpsc::Sender<T>) -> Self {
+impl<S> StreamInput<S> {
+    fn new(stream: S) -> Self {
         Self {
             stream: Box::pin(stream),
-            output: output.clone(),
         }
     }
 }
 
-impl<S, T, Key, In> InputReader<Key, In> for StreamInput<S, T>
+impl<S, Key, In> InputReader<Key, In> for StreamInput<S>
 where
     S: Stream<Item = (Key, In)> + Send,
-    T: Send,
 {
     async fn read(&mut self) -> Option<(Key, In)> {
-        tokio::select! {
-            biased;
-            _ = self.output.closed() => None,
-            item = self.stream.next() => item,
-        }
+        self.stream.next().await
     }
 }
 
@@ -68,12 +61,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let (output_writer, output_reader) = mpsc::channel(OUTPUT_BUFFER_SIZE);
-        keyed_executor_with_max_in_flight(
-            f,
-            StreamInput::new(self, output_writer.clone()),
-            output_writer,
-            max_in_flight,
-        );
+        keyed_executor_with_max_in_flight(f, StreamInput::new(self), output_writer, max_in_flight);
         ReceiverStream::new(output_reader)
     }
 }
