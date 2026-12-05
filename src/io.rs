@@ -2,6 +2,10 @@ use std::future::pending;
 use tokio::sync::{broadcast, mpsc};
 
 pub trait InputReader<Key, In> {
+    /// The executor runs one read at a time. Tokio can move the task between threads.
+    /// A read must be cancellation-safe. If the executor drops the future before
+    /// it returns an item, the next read must be able to continue without losing
+    /// or duplicating an item.
     fn read(&mut self) -> impl Future<Output = Option<(Key, In)>> + Send;
 }
 
