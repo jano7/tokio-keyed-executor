@@ -149,7 +149,9 @@ pub fn keyed_executor_with_limits_and_hasher<Key, In, Out, Err, Task, Fut>(
         HashMap::<Key, Worker<Key, In>, _>::with_capacity_and_hasher(max_in_flight, hash_builder);
 
     tokio::spawn(async move {
+        let mut batch = Vec::with_capacity(max_in_flight);
         let input_ended = loop {
+            let limit = max_in_flight - waiting_for_completion;
             tokio::select! {
                 biased;
                 _ = output.closed() => break false,
@@ -161,15 +163,17 @@ pub fn keyed_executor_with_limits_and_hasher<Key, In, Out, Err, Task, Fut>(
                         available_workers.push(entry.remove());
                     }
                 },
-                item = input.read(), if waiting_for_completion < max_in_flight => {
-                    let Some((key, input)) = item else {
+                read = input.read(&mut batch, limit), if limit > 0 => {
+                    if read == 0 {
                         break true;
-                    };
-                    let worker = active_workers.entry_ref(&key).or_insert_with(|| {
-                        available_workers.pop().unwrap() // safe to unwrap as it is guaranteed there is an available worker
-                    });
-                    worker.send(key, input);
-                    waiting_for_completion = waiting_for_completion.saturating_add(1);
+                    }
+                    for (key, input) in batch.drain(..) {
+                        let worker = active_workers.entry_ref(&key).or_insert_with(|| {
+                            available_workers.pop().unwrap()
+                        });
+                        worker.send(key, input);
+                    }
+                    waiting_for_completion += read;
                 },
             }
         };
@@ -208,12 +212,15 @@ pub fn keyed_executor_with_limits_and_hasher<Key, In, Out, Err, Task, Fut>(
 #[cfg(test)]
 mod tests {
     use super::{keyed_executor, keyed_executor_with_limits};
-    use confluent_kafka::common::serialization::StringDeserializer;
-    use confluent_kafka::consumer::{Consumer, ConsumerConfig, KafkaConsumer};
-    use std::collections::HashMap;
-    use std::time::Duration;
-    use tokio::sync::{mpsc, oneshot};
-    use tokio::time::{sleep, timeout};
+    use confluent_kafka::{
+        common::serialization::StringDeserializer,
+        consumer::{Consumer, ConsumerConfig, KafkaConsumer},
+    };
+    use std::{collections::HashMap, time::Duration};
+    use tokio::{
+        sync::{mpsc, oneshot},
+        time::timeout,
+    };
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
     async fn basic() {
@@ -235,7 +242,6 @@ mod tests {
         );
 
         println!("counter {counter}");
-        sleep(Duration::from_secs(10)).await;
 
         sender.send((1, 1)).unwrap();
         sender.send((2, 2)).unwrap();

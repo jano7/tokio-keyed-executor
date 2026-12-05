@@ -20,9 +20,18 @@ impl<S> StreamInput<S> {
 impl<S, Key, In> InputReader<Key, In> for StreamInput<S>
 where
     S: Stream<Item = (Key, In)> + Send,
+    Key: Send,
+    In: Send,
 {
-    async fn read(&mut self) -> Option<(Key, In)> {
-        self.stream.next().await
+    async fn read(&mut self, buffer: &mut Vec<(Key, In)>, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        let Some(item) = self.stream.next().await else {
+            return 0;
+        };
+        buffer.push(item);
+        1
     }
 }
 
