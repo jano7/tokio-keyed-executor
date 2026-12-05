@@ -16,12 +16,12 @@ where
     In: Send + 'static,
 {
     fn new<Out, Err, Task, Fut>(
-        task: Task,
+        mut task: Task,
         completed: mpsc::UnboundedSender<Key>,
         mut output: impl OutputWriter<Out, Err> + Send + 'static,
     ) -> Self
     where
-        Task: Fn(In) -> Fut + Send + 'static,
+        Task: FnMut(In) -> Fut + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let (sender, mut receiver) = mpsc::unbounded_channel::<(Key, In)>();
@@ -64,7 +64,7 @@ pub fn keyed_executor<Key, In, Out, Err, Task, Fut>(
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
-    Task: Fn(In) -> Fut + Clone + Send + 'static,
+    Task: FnMut(In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
     keyed_executor_with_limits(task, input, output, default_max_in_flight(), None);
@@ -83,7 +83,7 @@ pub fn keyed_executor_with_hasher<Key, In, Out, Err, Task, Fut>(
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
-    Task: Fn(In) -> Fut + Clone + Send + 'static,
+    Task: FnMut(In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
     keyed_executor_with_limits_and_hasher(
@@ -106,7 +106,7 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
-    Task: Fn(In) -> Fut + Clone + Send + 'static,
+    Task: FnMut(In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
     keyed_executor_with_limits_and_hasher(
@@ -132,7 +132,7 @@ pub fn keyed_executor_with_limits_and_hasher<Key, In, Out, Err, Task, Fut>(
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
-    Task: Fn(In) -> Fut + Clone + Send + 'static,
+    Task: FnMut(In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
     assert!(
@@ -213,20 +213,29 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
     use tokio::sync::{mpsc, oneshot};
-    use tokio::time::timeout;
+    use tokio::time::{sleep, timeout};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
     async fn basic() {
         let (sender, input) = mpsc::unbounded_channel();
         let (output, mut results) = mpsc::unbounded_channel();
+        let mut counter: i32 = -1;
         keyed_executor(
-            |value: u32| async move {
-                println!("processing {value}");
-                Ok::<_, String>(value + 1)
+            move |value: u32| {
+                counter += 1;
+                println!("init counter {counter}");
+                async move {
+                    counter += 1;
+                    println!("processing {value} with counter {counter}");
+                    Ok::<_, String>(value + 1)
+                }
             },
             input,
             output,
         );
+
+        println!("counter {counter}");
+        sleep(Duration::from_secs(10)).await;
 
         sender.send((1, 1)).unwrap();
         sender.send((2, 2)).unwrap();

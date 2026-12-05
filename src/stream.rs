@@ -39,7 +39,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         In: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: Fn(In) -> Fut + Clone + Send + 'static,
+        F: FnMut(In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         self.keyed_map_with_limits(f, default_max_in_flight(), None)
@@ -61,7 +61,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         In: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: Fn(In) -> Fut + Clone + Send + 'static,
+        F: FnMut(In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         self.keyed_map_with_limits_and_hasher(f, default_max_in_flight(), None, hash_builder)
@@ -79,7 +79,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         In: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: Fn(In) -> Fut + Clone + Send + 'static,
+        F: FnMut(In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         self.keyed_map_with_limits_and_hasher(
@@ -106,7 +106,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         In: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: Fn(In) -> Fut + Clone + Send + 'static,
+        F: FnMut(In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let (output_writer, output_reader) = mpsc::channel(OUTPUT_BUFFER_SIZE);
