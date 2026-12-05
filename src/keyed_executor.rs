@@ -1,5 +1,6 @@
 use crate::{InputReader, OutputWriter};
-use std::collections::{HashMap, hash_map::Entry};
+use ahash::RandomState;
+use hashbrown::HashMap;
 use std::hash::Hash;
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -86,7 +87,7 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
     Task: Fn(In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
-    debug_assert!(
+    assert!(
         max_in_flight >= 2,
         "max_in_flight must be at least 2 (got {max_in_flight})"
     );
@@ -96,7 +97,7 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
         available_workers.push(Worker::new(task.clone(), completed.clone(), output.clone()));
     }
     let mut waiting_for_completion = 0usize;
-    let mut active_workers = HashMap::<Key, Worker<Key, In>>::new();
+    let mut active_workers = HashMap::<Key, Worker<Key, In>, RandomState>::default();
 
     tokio::spawn(async move {
         let input_ended = loop {
@@ -114,17 +115,10 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
                     let Some((key, input)) = item else {
                         break true;
                     };
-                    match active_workers.entry(key.clone()) {
-                        Entry::Occupied(mut occupied_entry) => {
-                            occupied_entry.get_mut().send(key, input);
-                        },
-                        Entry::Vacant(vacant_entry) => {
-                            if let Some(mut worker) = available_workers.pop() {
-                                worker.send(key, input);
-                                vacant_entry.insert(worker);
-                            }
-                        },
-                    }
+                    let worker = active_workers.entry_ref(&key).or_insert_with(|| {
+                        available_workers.pop().unwrap() // safe to unwrap as it is guaranteed there is an available worker
+                    });
+                    worker.send(key, input);
                     waiting_for_completion = waiting_for_completion.saturating_add(1);
                 },
             }

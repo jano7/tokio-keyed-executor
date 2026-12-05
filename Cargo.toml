@@ -11,6 +11,8 @@ keywords = ["key", "sequential", "executor", "tokio"]
 categories = ["asynchronous", "concurrency"]
 
 [dependencies]
+ahash = "0.8.16"
+hashbrown = { version = "0.17.2", default-features = false, features = ["inline-more"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = "0.1"
 
