@@ -1,6 +1,7 @@
-use crate::{InputReader, default_max_in_flight, keyed_executor_with_limits};
+use crate::{InputReader, default_max_in_flight, keyed_executor_with_limits_and_hasher};
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::pin::Pin;
-use std::{hash::Hash, time::Duration};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 
@@ -44,6 +45,28 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         self.keyed_map_with_limits(f, default_max_in_flight(), None)
     }
 
+    /// Maps the stream with the supplied [`BuildHasher`] for its keys.
+    /// [`keyed_map`](Self::keyed_map) uses [`std::hash::RandomState`] by default.
+    ///
+    /// To use aHash, run `cargo add ahash@0.8` in your application. Then call
+    /// `stream.keyed_map_with_hasher(task, ahash::RandomState::new())`.
+    fn keyed_map_with_hasher<F, Fut, Out, Err>(
+        self,
+        f: F,
+        hash_builder: impl BuildHasher + Send + 'static,
+    ) -> impl Stream<Item = Result<Out, Err>> + Unpin + Send
+    where
+        Self: Send + 'static,
+        Key: Clone + Eq + Hash + Send + 'static,
+        In: Send + 'static,
+        Out: Send + 'static,
+        Err: Send + 'static,
+        F: Fn(In) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<Out, Err>> + Send + 'static,
+    {
+        self.keyed_map_with_limits_and_hasher(f, default_max_in_flight(), None, hash_builder)
+    }
+
     fn keyed_map_with_limits<F, Fut, Out, Err>(
         self,
         f: F,
@@ -59,13 +82,41 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         F: Fn(In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
+        self.keyed_map_with_limits_and_hasher(
+            f,
+            max_in_flight,
+            worker_shutdown_timeout,
+            RandomState::new(),
+        )
+    }
+
+    /// Uses the limits from [`keyed_map_with_limits`](Self::keyed_map_with_limits)
+    /// and a custom [`BuildHasher`]. Pass the hash builder after the worker shutdown
+    /// timeout, as in `stream.keyed_map_with_limits_and_hasher(task, 8, None, ahash::RandomState::new())`.
+    fn keyed_map_with_limits_and_hasher<F, Fut, Out, Err>(
+        self,
+        f: F,
+        max_in_flight: usize,
+        worker_shutdown_timeout: Option<Duration>,
+        hash_builder: impl BuildHasher + Send + 'static,
+    ) -> impl Stream<Item = Result<Out, Err>> + Unpin + Send
+    where
+        Self: Send + 'static,
+        Key: Clone + Eq + Hash + Send + 'static,
+        In: Send + 'static,
+        Out: Send + 'static,
+        Err: Send + 'static,
+        F: Fn(In) -> Fut + Clone + Send + 'static,
+        Fut: Future<Output = Result<Out, Err>> + Send + 'static,
+    {
         let (output_writer, output_reader) = mpsc::channel(OUTPUT_BUFFER_SIZE);
-        keyed_executor_with_limits(
+        keyed_executor_with_limits_and_hasher(
             f,
             StreamInput::new(self),
             output_writer,
             max_in_flight,
             worker_shutdown_timeout,
+            hash_builder,
         );
         ReceiverStream::new(output_reader)
     }
@@ -76,10 +127,46 @@ impl<S, Key, In> KeyedStreamExt<Key, In> for S where S: Stream<Item = (Key, In)>
 #[cfg(test)]
 mod tests {
     use super::KeyedStreamExt;
+    use std::hash::{BuildHasher, DefaultHasher};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     use std::time::Duration;
     use tokio::sync::{Notify, broadcast, mpsc};
     use tokio::time::timeout;
     use tokio_stream::{StreamExt, iter, wrappers::ReceiverStream};
+
+    #[tokio::test]
+    async fn uses_the_supplied_hash_builder() {
+        // Given a hash builder that records its use
+        struct RecordingBuilder(Arc<AtomicBool>);
+
+        impl BuildHasher for RecordingBuilder {
+            type Hasher = DefaultHasher;
+
+            fn build_hasher(&self) -> Self::Hasher {
+                self.0.store(true, Ordering::Relaxed);
+                DefaultHasher::new()
+            }
+        }
+
+        let used = Arc::new(AtomicBool::new(false));
+        let input = iter([("a", 1), ("a", 2)]);
+
+        // When the stream processes two items with the same key
+        let results = input
+            .keyed_map_with_hasher(
+                |value| std::future::ready(Ok::<_, ()>(value)),
+                RecordingBuilder(used.clone()),
+            )
+            .collect::<Vec<_>>()
+            .await;
+
+        // Then the executor uses the builder and returns both items in order
+        assert!(used.load(Ordering::Relaxed));
+        assert_eq!(results, [Ok(1), Ok(2)]);
+    }
 
     #[tokio::test]
     async fn maps_keys_concurrently_and_drains_each_key_in_order() {

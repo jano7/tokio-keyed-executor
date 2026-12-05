@@ -1,7 +1,7 @@
 use crate::{InputReader, OutputWriter};
-use ahash::RandomState;
 use hashbrown::{HashMap, hash_map::EntryRef};
-use std::{hash::Hash, time::Duration};
+use std::hash::{BuildHasher, Hash, RandomState};
+use std::time::Duration;
 use tokio::{runtime::Handle, sync::mpsc, task::JoinHandle, time::timeout};
 
 struct Worker<Key, In> {
@@ -70,13 +70,65 @@ pub fn keyed_executor<Key, In, Out, Err, Task, Fut>(
     keyed_executor_with_limits(task, input, output, default_max_in_flight(), None);
 }
 
+/// Uses the supplied [`BuildHasher`] to look up workers by key.
+/// [`keyed_executor`] uses [`std::hash::RandomState`] by default.
+///
+/// To use aHash, run `cargo add ahash@0.8` in your application. Then call
+/// `keyed_executor_with_hasher(task, input, output, ahash::RandomState::new())`.
+pub fn keyed_executor_with_hasher<Key, In, Out, Err, Task, Fut>(
+    task: Task,
+    input: impl InputReader<Key, In> + Send + 'static,
+    output: impl OutputWriter<Out, Err> + Send + 'static,
+    hash_builder: impl BuildHasher + Send + 'static,
+) where
+    Key: Clone + Hash + Eq + Send + 'static,
+    In: Send + 'static,
+    Task: Fn(In) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Result<Out, Err>> + Send + 'static,
+{
+    keyed_executor_with_limits_and_hasher(
+        task,
+        input,
+        output,
+        default_max_in_flight(),
+        None,
+        hash_builder,
+    );
+}
+
 /// `task` should never panic. Instead it should return an error in case of a failure.
 pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
+    task: Task,
+    input: impl InputReader<Key, In> + Send + 'static,
+    output: impl OutputWriter<Out, Err> + Send + 'static,
+    max_in_flight: usize,
+    worker_shutdown_timeout: Option<Duration>,
+) where
+    Key: Clone + Hash + Eq + Send + 'static,
+    In: Send + 'static,
+    Task: Fn(In) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Result<Out, Err>> + Send + 'static,
+{
+    keyed_executor_with_limits_and_hasher(
+        task,
+        input,
+        output,
+        max_in_flight,
+        worker_shutdown_timeout,
+        RandomState::new(),
+    );
+}
+
+/// Uses the limits from [`keyed_executor_with_limits`] and a custom [`BuildHasher`].
+/// Pass the hash builder after the worker shutdown timeout, as in
+/// `keyed_executor_with_limits_and_hasher(task, input, output, 8, None, ahash::RandomState::new())`.
+pub fn keyed_executor_with_limits_and_hasher<Key, In, Out, Err, Task, Fut>(
     task: Task,
     mut input: impl InputReader<Key, In> + Send + 'static,
     output: impl OutputWriter<Out, Err> + Send + 'static,
     max_in_flight: usize,
     worker_shutdown_timeout: Option<Duration>,
+    hash_builder: impl BuildHasher + Send + 'static,
 ) where
     Key: Clone + Hash + Eq + Send + 'static,
     In: Send + 'static,
@@ -93,7 +145,8 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
         available_workers.push(Worker::new(task.clone(), completed.clone(), output.clone()));
     }
     let mut waiting_for_completion = 0usize;
-    let mut active_workers = HashMap::<Key, Worker<Key, In>, RandomState>::default();
+    let mut active_workers =
+        HashMap::<Key, Worker<Key, In>, _>::with_capacity_and_hasher(max_in_flight, hash_builder);
 
     tokio::spawn(async move {
         let input_ended = loop {
