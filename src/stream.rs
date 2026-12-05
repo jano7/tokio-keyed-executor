@@ -1,7 +1,6 @@
-use crate::{InputReader, keyed_executor_with_limits};
+use crate::{InputReader, default_max_in_flight, keyed_executor_with_limits};
 use std::pin::Pin;
 use std::{hash::Hash, time::Duration};
-use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 
@@ -42,8 +41,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         F: Fn(In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
-        let max_in_flight = Handle::current().metrics().num_workers();
-        self.keyed_map_with_limits(f, max_in_flight, None)
+        self.keyed_map_with_limits(f, default_max_in_flight(), None)
     }
 
     fn keyed_map_with_limits<F, Fut, Out, Err>(

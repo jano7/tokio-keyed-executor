@@ -55,6 +55,10 @@ where
     }
 }
 
+pub(crate) fn default_max_in_flight() -> usize {
+    Handle::current().metrics().num_workers().max(2)
+}
+
 /// `task` should never panic. Instead it should return an error in case of a failure.
 pub fn keyed_executor<Key, In, Out, Err, Task, Fut>(
     task: Task,
@@ -66,14 +70,13 @@ pub fn keyed_executor<Key, In, Out, Err, Task, Fut>(
     Task: Fn(In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
-    let max_in_flight = Handle::current().metrics().num_workers();
-    keyed_executor_with_limits(task, input, output, max_in_flight, None);
+    keyed_executor_with_limits(task, input, output, default_max_in_flight(), None);
 }
 
 /// `task` should never panic. Instead it should return an error in case of a failure.
 pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
     task: Task,
-    input: impl InputReader<Key, In> + Send + 'static,
+    mut input: impl InputReader<Key, In> + Send + 'static,
     output: impl OutputWriter<Out, Err> + Send + 'static,
     max_in_flight: usize,
     worker_shutdown_timeout: Option<Duration>,
@@ -83,7 +86,10 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
     Task: Fn(In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
-    let max_in_flight = max_in_flight.max(2);
+    debug_assert!(
+        max_in_flight >= 2,
+        "max_in_flight must be at least 2 (got {max_in_flight})"
+    );
     let (completed, mut completed_recv) = mpsc::unbounded_channel();
     let mut available_workers = Vec::with_capacity(max_in_flight);
     for _ in 0..max_in_flight {
@@ -91,18 +97,12 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
     }
     let mut waiting_for_completion = 0usize;
     let mut active_workers = HashMap::<Key, Worker<Key, In>>::new();
-    let mut reader = Some(input);
 
     tokio::spawn(async move {
-        while reader.is_some() || waiting_for_completion > 0 {
+        let input_ended = loop {
             tokio::select! {
                 biased;
-                _ = output.closed() => {
-                    // Release the input source before waiting for workers to stop.
-                    // A task may need it to release a resource before it can finish otherwise a deadlock may occur.
-                    drop(reader);
-                    break;
-                }
+                _ = output.closed() => break false,
                 Some(key) = completed_recv.recv() => {
                     waiting_for_completion = waiting_for_completion.saturating_sub(1);
                     if let Some(worker) = active_workers.get_mut(&key) && worker.completed()
@@ -110,12 +110,9 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
                         available_workers.push(worker);
                     }
                 },
-                item = async { reader.as_mut()?.read().await }, if reader.is_some() && waiting_for_completion < max_in_flight => {
+                item = input.read(), if waiting_for_completion < max_in_flight => {
                     let Some((key, input)) = item else {
-                        // Drop the reader now.
-                        // A task may need it to release a resource before it can finish otherwise a deadlock may occur.
-                        reader = None;
-                        continue;
+                        break true;
                     };
                     match active_workers.entry(key.clone()) {
                         Entry::Occupied(mut occupied_entry) => {
@@ -131,6 +128,16 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
                     waiting_for_completion = waiting_for_completion.saturating_add(1);
                 },
             }
+        };
+        drop(input); // drop the input now - in case a running task is waiting for it to be released
+        if input_ended {
+            for _ in 0..waiting_for_completion {
+                tokio::select! {
+                    biased;
+                    _ = output.closed() => break,
+                    _ = completed_recv.recv() => {}
+                }
+            }
         }
         if let Some(worker_shutdown_timeout) = worker_shutdown_timeout {
             let mut handles: Vec<_> = active_workers
@@ -138,18 +145,18 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
                 .chain(available_workers)
                 .map(|worker| worker.handle)
                 .collect();
-            if timeout(worker_shutdown_timeout, async {
+            timeout(worker_shutdown_timeout, async {
                 for handle in &mut handles {
                     let _ = handle.await;
                 }
             })
             .await
-            .is_err()
-            {
-                for handle in handles {
-                    handle.abort();
-                }
-            }
+            .unwrap_or_else(|_| {
+                handles
+                    .into_iter()
+                    .filter(|handle| !handle.is_finished())
+                    .for_each(|handle| handle.abort())
+            });
         }
     });
 }
