@@ -1,12 +1,8 @@
 use crate::{InputReader, OutputWriter};
 use ahash::RandomState;
-use hashbrown::HashMap;
-use std::hash::Hash;
-use std::time::Duration;
-use tokio::runtime::Handle;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use hashbrown::{HashMap, hash_map::EntryRef};
+use std::{hash::Hash, time::Duration};
+use tokio::{runtime::Handle, sync::mpsc, task::JoinHandle, time::timeout};
 
 struct Worker<Key, In> {
     sender: mpsc::UnboundedSender<(Key, In)>,
@@ -106,9 +102,10 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
                 _ = output.closed() => break false,
                 Some(key) = completed_recv.recv() => {
                     waiting_for_completion = waiting_for_completion.saturating_sub(1);
-                    if let Some(worker) = active_workers.get_mut(&key) && worker.completed()
-                        && let Some(worker) = active_workers.remove(&key) {
-                        available_workers.push(worker);
+                    if let EntryRef::Occupied(mut entry) = active_workers.entry_ref(&key)
+                        && entry.get_mut().completed()
+                    {
+                        available_workers.push(entry.remove());
                     }
                 },
                 item = input.read(), if waiting_for_completion < max_in_flight => {
@@ -123,7 +120,7 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
                 },
             }
         };
-        drop(input); // drop the input now - in case a running task is waiting for it to be released
+        drop(input); // a running task may be waiting for the input to be released
         if input_ended {
             for _ in 0..waiting_for_completion {
                 tokio::select! {
