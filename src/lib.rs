@@ -6,6 +6,23 @@
 //!
 //! Use [`keyed_executor()`] to process keyed input or [`KeyedStreamExt`]
 //! to process a stream.
+//!
+//! # Shutdown
+//!
+//! Closing the output signals the executor to shut down. When
+//! [`OutputWriter::closed`] completes, the executor stops reading and drops
+//! the input source, even if all execution slots are in use. Dropping the
+//! mapped output stream also sends this signal.
+//!
+//! To process every message, end the input and keep consuming results.
+//! When the executor reads the end of input, it drops the source. While the
+//! output remains open, workers finish all queued and running tasks and write
+//! their results.
+//!
+//! The `worker_shutdown_timeout` applies when the executor waits for workers
+//! to stop. If the input ends and the output stays open, this timeout starts
+//! only after the workers have written all results. If the timeout expires,
+//! the executor aborts any workers that are still running.
 
 mod io;
 mod keyed_executor;

@@ -59,6 +59,16 @@ impl<Out: Send, Err: Send> OutputWriter<Out, Err> for mpsc::UnboundedSender<Resu
     }
 }
 
+/// # Warning
+///
+/// Use broadcast output with caution when receivers can disconnect. If the
+/// last receiver disconnects, the executor can stop reading input. If a worker
+/// sends a result while no receiver is connected, the worker stops. A new
+/// receiver can then subscribe before the dispatcher observes the disconnect,
+/// leaving the dispatcher waiting indefinitely for that worker.
+///
+/// To keep the executor running, subscribe the new receiver before dropping
+/// the last connected receiver.
 impl<Out: Send, Err: Send> OutputWriter<Out, Err> for broadcast::Sender<Result<Out, Err>> {
     async fn write(&mut self, out: Result<Out, Err>) -> bool {
         self.send(out).is_ok()
