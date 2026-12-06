@@ -16,5 +16,10 @@ run-example:
 doc:
     cargo doc --no-deps
 
+verify-publish: build
+    cargo package --list
+    cargo publish --dry-run
+
 clean:
     cargo clean
+    rm -f Cargo.lock
