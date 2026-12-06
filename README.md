@@ -1,5 +1,91 @@
 # tokio-keyed-executor
 
-Key Sequential Executor for Tokio
+Run asynchronous tasks on Tokio in input order for each key. Tasks with the same key run one at a time. Tasks with different keys can run concurrently. **This library is a work in progress.**
 
-**!!! Work In Progress !!!**
+An order service, for example, must create an order before it can apply a change to that order. Use the order ID as the key so that another order can proceed while the first one waits for a database write. Keys can arrive at any time. The motivation comes from the Java [Key Sequential Executor](https://github.com/jano7/executor).
+
+## Installation
+
+Use Rust 1.88 or later. Add these dependencies to your application's `Cargo.toml` to run the examples.
+
+```toml
+[dependencies]
+tokio-keyed-executor = { git = "https://github.com/jano7/tokio-keyed-executor" }
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
+tokio-stream = "0.1"
+```
+
+## Process a stream
+
+Call `keyed_map` on a stream of `(key, value)` pairs inside a Tokio runtime. The task receives the value. Include the key in the value if you need it in the result. Results for different keys can arrive in any order.
+
+```rust
+use std::collections::HashMap;
+use tokio_keyed_executor::KeyedStreamExt;
+use tokio_stream::{self as stream, StreamExt};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let events = [("A", "create"), ("B", "create"), ("A", "amend")];
+    let mut results = stream::iter(events)
+        .map(|(id, event)| (id, (id, event)))
+        .keyed_map(|event| async move { Ok::<_, ()>(event) });
+
+    let mut history = HashMap::new();
+    while let Some(result) = results.next().await {
+        let (id, event) = result.unwrap();
+        history.entry(id).or_insert_with(Vec::new).push(event);
+    }
+
+    assert_eq!(history["A"], ["create", "amend"]);
+    assert_eq!(history["B"], ["create"]);
+}
+```
+
+## Process channel input
+
+Call `keyed_executor(task, input, output)` to start the executor in the background. The output receives one `Result` for each item while it stays open. Return `Err` if a task fails. The worker sends the error and proceeds to the next item for that key. A panic can stop the worker and leave the executor waiting for it.
+
+```rust
+use tokio::sync::mpsc;
+use tokio_keyed_executor::keyed_executor;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (sender, input) = mpsc::channel(2);
+    let (output, mut results) = mpsc::channel(2);
+    keyed_executor(
+        |text: &'static str| async move { text.parse::<u32>() },
+        input,
+        output,
+    );
+
+    sender.send(("meter", "invalid")).await.unwrap();
+    sender.send(("meter", "42")).await.unwrap();
+    drop(sender);
+
+    assert!(results.recv().await.unwrap().is_err());
+    assert_eq!(results.recv().await, Some(Ok(42)));
+    assert_eq!(results.recv().await, None);
+}
+```
+
+Both bounded and unbounded Tokio `mpsc` channels work for input and output. Use `Drain` as the output to discard results. You can also use a Tokio `broadcast` sender for output. When you replace its last receiver, subscribe the new receiver first. A gap with no receivers can stop a worker and leave the executor waiting.
+
+For custom I/O, implement `InputReader` or `OutputWriter`. A reader appends up to the requested limit in input order and returns the number of items it appended. For a positive limit, zero means the input has ended. If a read is cancelled, it must preserve the buffer and the input position. A writer returns `true` after a successful write. Its `closed()` future signals when the executor must stop reading.
+
+## Capacity and shutdown
+
+Use `keyed_map_with_limits(task, max_in_flight, worker_shutdown_timeout)` for a stream. For channels, pass the same two limits after the output argument to `keyed_executor_with_limits`.
+
+- `max_in_flight` limits unfinished items across all keys. Each item uses a slot from the time the executor reads it until the worker writes its result. Items waiting for an earlier task with the same key also use slots. When all slots are in use, the executor pauses input. Use bounded channels to limit the items buffered outside the executor.
+- The minimum value is 2. The default is the number of Tokio runtime worker threads, with a minimum of 2.
+- Both APIs use `std::hash::RandomState` for key lookup. Use the `_with_hasher` or `_with_limits_and_hasher` variant to supply a different `BuildHasher`.
+
+To finish all work, end the input and keep reading results until the output ends. For `mpsc` input, drop all input senders. To stop reading input early, drop the mapped stream or close the output receiver. Work already in progress can continue.
+
+`worker_shutdown_timeout` sets how long the executor waits for workers to stop before it aborts them. The default is `None`. If input ends and output stays open, the executor waits for all results before it starts this timeout.
+
+## License
+
+[MIT License](LICENSE)
