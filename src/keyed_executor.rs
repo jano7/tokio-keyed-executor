@@ -177,7 +177,7 @@ pub fn keyed_executor_with_limits_and_hasher<Key, In, Out, Err, Task, Fut>(
                 },
             }
         };
-        drop(input); // a running task may be waiting for the input to be released
+        drop(input);
         if input_ended {
             for _ in 0..waiting_for_completion {
                 tokio::select! {
