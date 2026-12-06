@@ -1,3 +1,5 @@
+// Point the README's license link at the full text included below in rustdoc.
+#![doc = "[license-file]: #mit-license\n"]
 #![doc = include_str!("../README.md")]
 //! Run asynchronous tasks in order for each key.
 //!
@@ -23,6 +25,7 @@
 //! to stop. If the input ends and the output stays open, this timeout starts
 //! only after the workers have written all results. If the timeout expires,
 //! the executor aborts any workers that are still running.
+#![doc = concat!("\n## ", include_str!("../LICENSE"))]
 
 mod io;
 mod keyed_executor;

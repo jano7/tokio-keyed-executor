@@ -96,4 +96,6 @@ To finish all work, end the input and keep reading results until the output ends
 
 ## License
 
-[MIT License](LICENSE)
+[MIT License][license-file]
+
+[license-file]: ./LICENSE

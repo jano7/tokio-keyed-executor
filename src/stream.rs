@@ -41,6 +41,10 @@ where
 const OUTPUT_BUFFER_SIZE: usize = 16;
 
 pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
+    /// Maps values asynchronously in input order per key.
+    ///
+    /// Different keys may run concurrently. The closure receives only the value
+    /// from each `(key, value)` pair, and the output stream yields its results.
     fn keyed_map<F, Fut, Out, Err>(
         self,
         f: F,

@@ -4,6 +4,49 @@ use confluent_kafka::{
 };
 use std::{collections::HashMap, time::Duration};
 
+pub enum Side {
+    Buy,
+    Sell,
+}
+
+pub enum OrderRequest {
+    NewOrder {
+        client_order_id: String,
+        side: Side,
+        qty: u32,
+        limit_price: Option<f32>,
+    },
+    OrderAmend,
+    OrderCancel,
+}
+
+pub enum OrderEvent {
+    OrderAccepted,
+    OrderAmended,
+    OrderCanceled,
+    OrderExecuted,
+    OrderRequestRejected,
+}
+
+pub enum OrderStatus {
+    New,
+    Working,
+    Cancelling,
+    Amending,
+    Cancelled,
+    Executed,
+}
+
+pub struct Order {
+    pub client_order_id: String,
+    pub order_id: Option<u64>,
+    pub side: Side,
+    pub requested_qty: u32,
+    pub filled_qty: u32,
+    pub last_event_id: Option<u64>,
+    pub status: OrderStatus,
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let props = HashMap::from([
