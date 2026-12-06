@@ -9,7 +9,7 @@ build:
     cargo build
 
 run-example:
-    cargo run --example kafka
+    cargo run --example simple_oms
 
 doc:
     cargo doc --no-deps --all-features

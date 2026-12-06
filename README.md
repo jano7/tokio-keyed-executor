@@ -1,8 +1,10 @@
 # tokio-keyed-executor
 
-Run asynchronous tasks on Tokio in input order for each key. Tasks with the same key run one at a time. Tasks with different keys can run concurrently. **This library is a work in progress.**
+This small library provides an optimized solution to a problem where tasks for a particular key need to be processed sequentially as they arrive, but, on the other hand, tasks for unrelated keys can be processed in parallel. Moreover, this library works well in a situation where all the possible keys and their number are not known upfront.
 
-An order service, for example, must create an order before it can apply a change to that order. Use the order ID as the key so that another order can proceed while the first one waits for a database write. Keys can arrive at any time. The motivation comes from the Java [Key Sequential Executor](https://github.com/jano7/executor).
+The inspiration comes from my earlier Java implementation of a [Key Sequential Executor](https://github.com/jano7/executor). This implementation is specific to [tokio](https://tokio.rs) runtime.
+
+**This library is a work in progress.**
 
 ## Installation
 
