@@ -8,8 +8,10 @@ build:
     cargo build
 
 compatibility-build:
-    # cargo +1.88.0 test TODO the kafka test compilation fails
     cargo +1.88.0 build
+
+run-example:
+    cargo run --example kafka
 
 doc:
     cargo doc --no-deps
