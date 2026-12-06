@@ -7,9 +7,6 @@ build:
     cargo clippy --all-targets -- -D warnings
     cargo build
 
-compatibility-build:
-    cargo +1.88.0 build
-
 run-example:
     cargo run --example kafka
 
@@ -17,6 +14,7 @@ doc:
     cargo doc --no-deps
 
 verify-publish: build
+    cargo +1.88.0 build
     cargo package --list
     cargo publish --dry-run
 
