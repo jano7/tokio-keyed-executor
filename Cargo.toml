@@ -17,3 +17,4 @@ tokio-stream = "0.1"
 
 [dev-dependencies]
 confluent-kafka = "1.0.1"
+testcontainers-modules = { version = "0.15.0", features = ["kafka"] }
