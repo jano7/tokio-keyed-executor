@@ -6,11 +6,11 @@ An order service, for example, must create an order before it can apply a change
 
 ## Installation
 
-Use Rust 1.88 or later. Add these dependencies to your application's `Cargo.toml` to run the examples.
+Use Rust 1.88 or later. The stream example requires the `stream` feature and `tokio-stream`. For channel input alone, omit both.
 
 ```toml
 [dependencies]
-tokio-keyed-executor = { git = "https://github.com/jano7/tokio-keyed-executor" }
+tokio-keyed-executor = { version = "0.1.0", features = ["stream"] }
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
 tokio-stream = "0.1"
 ```
@@ -20,12 +20,15 @@ tokio-stream = "0.1"
 Call `keyed_map` on a stream of `(key, value)` pairs inside a Tokio runtime. The task receives the value. Include the key in the value if you need it in the result. Results for different keys can arrive in any order.
 
 ```rust
-use std::collections::HashMap;
-use tokio_keyed_executor::KeyedStreamExt;
-use tokio_stream::{self as stream, StreamExt};
-
+# #[cfg(not(feature = "stream"))]
+# fn main() {}
+# #[cfg(feature = "stream")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    use std::collections::HashMap;
+    use tokio_keyed_executor::KeyedStreamExt;
+    use tokio_stream::{self as stream, StreamExt};
+
     let events = [("A", "create"), ("B", "create"), ("A", "amend")];
     let mut results = stream::iter(events)
         .map(|(id, event)| (id, (id, event)))

@@ -6,8 +6,11 @@
 //! Tasks with the same key run one at a time, in input order.
 //! Tasks with different keys can run concurrently.
 //!
-//! Use [`keyed_executor()`] to process keyed input or [`KeyedStreamExt`]
-//! to process a stream.
+//! Use [`keyed_executor()`] to process keyed input.
+#![cfg_attr(
+    feature = "stream",
+    doc = "Use [`KeyedStreamExt`] to process a stream."
+)]
 //!
 //! # Shutdown
 //!
@@ -29,8 +32,10 @@
 
 mod io;
 mod keyed_executor;
+#[cfg(feature = "stream")]
 mod stream;
 
 pub use io::*;
 pub use keyed_executor::*;
+#[cfg(feature = "stream")]
 pub use stream::KeyedStreamExt;

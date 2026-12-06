@@ -10,10 +10,16 @@ rust-version = "1.88"
 keywords = ["key", "sequential", "executor", "tokio"]
 categories = ["asynchronous", "concurrency"]
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+stream = ["dep:tokio-stream"]
+
 [dependencies]
 hashbrown = { version = "0.17.2", default-features = false, features = ["default-hasher", "inline-more"] }
 tokio = { version = "1.54.1", features = ["full"] }
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1", optional = true }
 
 [dev-dependencies]
 confluent-kafka = "1.0.1"

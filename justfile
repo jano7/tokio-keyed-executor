@@ -4,14 +4,15 @@ default:
 build:
     cargo fmt --all
     export RUST_BACKTRACE=full && cargo test -- --nocapture
-    cargo clippy --all-targets -- -D warnings
+    export RUST_BACKTRACE=full && cargo test --features stream -- --nocapture
+    cargo clippy --all-targets --all-features -- -D warnings
     cargo build
 
 run-example:
     cargo run --example kafka
 
 doc:
-    cargo doc --no-deps
+    cargo doc --no-deps --all-features
 
 verify-publish: build
     cargo +1.88.0 build
