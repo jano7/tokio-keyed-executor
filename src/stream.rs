@@ -1,7 +1,10 @@
 use crate::{InputReader, default_max_in_flight, keyed_executor_with_limits_and_hasher};
-use std::hash::{BuildHasher, Hash, RandomState};
-use std::pin::Pin;
-use std::time::Duration;
+use hashbrown::DefaultHashBuilder;
+use std::{
+    hash::{BuildHasher, Hash},
+    pin::Pin,
+    time::Duration,
+};
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 
@@ -55,10 +58,10 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
     }
 
     /// Maps the stream with the supplied [`BuildHasher`] for its keys.
-    /// [`keyed_map`](Self::keyed_map) uses [`std::hash::RandomState`] by default.
+    /// [`keyed_map`](Self::keyed_map) uses hashbrown's [`DefaultHashBuilder`] by default.
     ///
-    /// To use aHash, run `cargo add ahash@0.8` in your application. Then call
-    /// `stream.keyed_map_with_hasher(task, ahash::RandomState::new())`.
+    /// For standard library hashing, call
+    /// `stream.keyed_map_with_hasher(task, std::hash::RandomState::new())`.
     fn keyed_map_with_hasher<F, Fut, Out, Err>(
         self,
         f: F,
@@ -95,13 +98,13 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
             f,
             max_in_flight,
             worker_shutdown_timeout,
-            RandomState::new(),
+            DefaultHashBuilder::default(),
         )
     }
 
     /// Uses the limits from [`keyed_map_with_limits`](Self::keyed_map_with_limits)
     /// and a custom [`BuildHasher`]. Pass the hash builder after the worker shutdown
-    /// timeout, as in `stream.keyed_map_with_limits_and_hasher(task, 8, None, ahash::RandomState::new())`.
+    /// timeout, as in `stream.keyed_map_with_limits_and_hasher(task, 8, None, std::hash::RandomState::new())`.
     fn keyed_map_with_limits_and_hasher<F, Fut, Out, Err>(
         self,
         f: F,

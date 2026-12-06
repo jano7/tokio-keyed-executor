@@ -1,7 +1,9 @@
 use crate::{InputReader, OutputWriter};
-use hashbrown::{HashMap, hash_map::EntryRef};
-use std::hash::{BuildHasher, Hash, RandomState};
-use std::time::Duration;
+use hashbrown::{DefaultHashBuilder, HashMap, hash_map::EntryRef};
+use std::{
+    hash::{BuildHasher, Hash},
+    time::Duration,
+};
 use tokio::{runtime::Handle, sync::mpsc, task::JoinHandle, time::timeout};
 
 struct Worker<Key, In> {
@@ -71,10 +73,10 @@ pub fn keyed_executor<Key, In, Out, Err, Task, Fut>(
 }
 
 /// Uses the supplied [`BuildHasher`] to look up workers by key.
-/// [`keyed_executor`] uses [`std::hash::RandomState`] by default.
+/// [`keyed_executor`] uses hashbrown's [`DefaultHashBuilder`] by default.
 ///
-/// To use aHash, run `cargo add ahash@0.8` in your application. Then call
-/// `keyed_executor_with_hasher(task, input, output, ahash::RandomState::new())`.
+/// For standard library hashing, call
+/// `keyed_executor_with_hasher(task, input, output, std::hash::RandomState::new())`.
 pub fn keyed_executor_with_hasher<Key, In, Out, Err, Task, Fut>(
     task: Task,
     input: impl InputReader<Key, In> + Send + 'static,
@@ -115,13 +117,13 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
         output,
         max_in_flight,
         worker_shutdown_timeout,
-        RandomState::new(),
+        DefaultHashBuilder::default(),
     );
 }
 
 /// Uses the limits from [`keyed_executor_with_limits`] and a custom [`BuildHasher`].
 /// Pass the hash builder after the worker shutdown timeout, as in
-/// `keyed_executor_with_limits_and_hasher(task, input, output, 8, None, ahash::RandomState::new())`.
+/// `keyed_executor_with_limits_and_hasher(task, input, output, 8, None, std::hash::RandomState::new())`.
 pub fn keyed_executor_with_limits_and_hasher<Key, In, Out, Err, Task, Fut>(
     task: Task,
     mut input: impl InputReader<Key, In> + Send + 'static,
