@@ -19,7 +19,7 @@ where
 {
     fn new<Out, Err, Task, Fut>(
         mut task: Task,
-        completed: mpsc::UnboundedSender<(Key, bool)>,
+        completed: mpsc::UnboundedSender<Key>,
         mut output: impl OutputWriter<Out, Err> + Send + 'static,
     ) -> Self
     where
@@ -34,13 +34,10 @@ where
                 let out = task(input).await;
                 let task_failed = out.is_err();
                 let output_closed = !output.write(out).await;
-                if output_closed {
+                if output_closed || task_failed {
                     break;
                 }
-                let _ = completed.send((key, task_failed));
-                if task_failed {
-                    break;
-                }
+                let _ = completed.send(key);
             }
         });
         Self {
@@ -139,7 +136,7 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
 /// `keyed_executor_with_limits_and_hasher(task, input, output, 8, None, std::hash::RandomState::new())`.
 pub fn keyed_executor_with_limits_and_hasher<Key, In, Out, Err, Task, Fut>(
     task: Task,
-    input: impl InputReader<Key, In> + Send + 'static,
+    mut input: impl InputReader<Key, In> + Send + 'static,
     output: impl OutputWriter<Out, Err> + Send + 'static,
     max_in_flight: usize,
     worker_shutdown_timeout: Option<Duration>,
@@ -162,62 +159,51 @@ pub fn keyed_executor_with_limits_and_hasher<Key, In, Out, Err, Task, Fut>(
         available_workers.push(Worker::new(task.clone(), completed.clone(), output.clone()));
     }
     let mut waiting_for_completion = 0usize;
-    // A failed key keeps its entry with no worker for the lifetime of the executor.
-    let mut workers_by_key = HashMap::<Key, Option<Worker<Key, In>>, _>::with_capacity_and_hasher(
-        max_in_flight,
-        hash_builder,
-    );
+    let mut active_workers =
+        HashMap::<Key, Worker<Key, In>, _>::with_capacity_and_hasher(max_in_flight, hash_builder);
 
     tokio::spawn(async move {
         let mut batch = Vec::with_capacity(max_in_flight);
-        let mut input = Some(input);
-        while input.is_some() || waiting_for_completion > 0 {
+        let input_ended = loop {
             let limit = max_in_flight - waiting_for_completion;
             tokio::select! {
                 biased;
-                _ = output.closed() => break,
-                Some((key, task_failed)) = completed_recv.recv() => {
-                    let EntryRef::Occupied(mut entry) = workers_by_key.entry_ref(&key) else {
-                        unreachable!("a completion must have an assigned worker");
-                    };
-                    let worker = entry.get_mut().as_mut().unwrap();
-                    if task_failed {
-                        waiting_for_completion -= worker.queued;
-                        *entry.get_mut() = None;
-                    } else {
-                        waiting_for_completion -= 1;
-                        if worker.completed() {
-                            available_workers.push(entry.remove().unwrap());
-                        }
+                _ = output.closed() => break false,
+                Some(key) = completed_recv.recv() => {
+                    waiting_for_completion = waiting_for_completion.saturating_sub(1);
+                    if let EntryRef::Occupied(mut entry) = active_workers.entry_ref(&key)
+                        && entry.get_mut().completed()
+                    {
+                        available_workers.push(entry.remove());
                     }
                 },
-                read = async { input.as_mut().unwrap().read(&mut batch, limit).await }, if input.is_some() && limit > 0 => {
+                read = input.read(&mut batch, limit), if limit > 0 => {
                     if read == 0 {
-                        input = None;
-                        continue;
+                        break true;
                     }
                     for (key, input) in batch.drain(..) {
-                        let worker = workers_by_key.entry_ref(&key).or_insert_with(|| {
-                            Some(available_workers.pop().unwrap_or_else(|| {
-                                Worker::new(task.clone(), completed.clone(), output.clone())
-                            }))
+                        let worker = active_workers.entry_ref(&key).or_insert_with(|| {
+                            available_workers.pop().unwrap()
                         });
-                        if let Some(worker) = worker {
                             worker.send(key, input);
-                            waiting_for_completion += 1;
-                        } else {
-                            // An always-ready source can supply failed keys indefinitely.
-                            tokio::task::consume_budget().await;
-                        }
                     }
+                    waiting_for_completion += read;
                 },
             }
-        }
+        };
         drop(input);
+        if input_ended {
+            for _ in 0..waiting_for_completion {
+                tokio::select! {
+                    biased;
+                    _ = output.closed() => break,
+                    _ = completed_recv.recv() => {}
+                }
+            }
+        }
         if let Some(worker_shutdown_timeout) = worker_shutdown_timeout {
-            let mut handles: Vec<_> = workers_by_key
+            let mut handles: Vec<_> = active_workers
                 .into_values()
-                .flatten()
                 .chain(available_workers)
                 .map(|worker| worker.handle)
                 .collect();
@@ -391,53 +377,6 @@ mod tests {
         for release in releases {
             release.send(()).unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn skips_queued_and_future_tasks_for_a_failed_key() {
-        let (sender, input) = mpsc::unbounded_channel();
-        let (output, mut receiver) = mpsc::channel(1);
-        let (started, starts) = std::sync::mpsc::channel();
-        keyed_executor_with_limits(
-            move |value: u32| {
-                started.send(value).unwrap();
-                std::future::ready(value.checked_mul(2).ok_or(value))
-            },
-            input,
-            output,
-            2,
-            None,
-        );
-
-        // Each failing task and its queued sibling fill both slots.
-        let overflow = u32::MAX;
-        for item in [
-            ("a", overflow),
-            ("a", 1),
-            ("b", overflow - 1),
-            ("b", 2),
-            ("a", 3),
-            ("b", 4),
-            ("c", 21),
-        ] {
-            sender.send(item).unwrap();
-        }
-        drop(sender);
-
-        let results = timeout(Duration::from_secs(1), async {
-            let mut results = Vec::new();
-            while let Some(result) = receiver.recv().await {
-                results.push(result);
-            }
-            results
-        })
-        .await
-        .expect("the executor must release both slots and close the output");
-        assert_eq!(results, [Err(overflow), Err(overflow - 1), Ok(42)]);
-        assert_eq!(
-            starts.try_iter().collect::<Vec<_>>(),
-            [overflow, overflow - 1, 21]
-        );
     }
 
     #[tokio::test]

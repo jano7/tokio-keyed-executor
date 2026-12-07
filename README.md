@@ -24,12 +24,12 @@ async fn main() {
         output,
     );
 
-    sender.send(("meter", "invalid")).await.unwrap();
     sender.send(("meter", "42")).await.unwrap();
+    sender.send(("meter", "invalid")).await.unwrap();
     drop(sender);
 
-    assert!(results.recv().await.unwrap().is_err());
     assert_eq!(results.recv().await, None);
+    assert!(results.recv().await.unwrap().is_err());
 }
 ```
 
