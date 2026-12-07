@@ -28,7 +28,7 @@ async fn main() {
     sender.send(("meter", "invalid")).await.unwrap();
     drop(sender);
 
-    assert_eq!(results.recv().await, None);
+    assert_eq!(results.recv().await, Some(Ok(42)));
     assert!(results.recv().await.unwrap().is_err());
 }
 ```

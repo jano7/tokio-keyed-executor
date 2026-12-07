@@ -216,6 +216,7 @@ mod tests {
         assert_eq!(b, [4]);
     }
 
+    // review this test - seems to be a nonsense
     #[tokio::test]
     async fn drops_the_finished_source_before_the_last_task_completes() {
         // Given a source that owns the only sender for a broadcast channel
@@ -223,11 +224,13 @@ mod tests {
         let input = iter([()]).map(move |()| ((), sender.subscribe()));
 
         // When the last task waits for the source to release the sender
-        let mapped = input.keyed_map(|mut receiver| async move { receiver.recv().await });
+        let mapped = input.keyed_map(|mut receiver| async move {
+            Ok::<_, ()>(receiver.recv().await.unwrap_err())
+        });
         let results = timeout(Duration::from_secs(1), mapped.collect::<Vec<_>>()).await;
 
         // Then the task observes the closed channel and the mapped stream ends
-        assert_eq!(results.unwrap(), [Err(broadcast::error::RecvError::Closed)]);
+        assert_eq!(results.unwrap(), [Ok(broadcast::error::RecvError::Closed)]);
     }
 
     #[tokio::test]
