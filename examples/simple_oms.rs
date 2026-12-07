@@ -4,6 +4,10 @@ use confluent_kafka::{
 };
 use std::{collections::HashMap, time::Duration};
 
+type ClOrdId = String;
+type Err = String;
+
+#[derive(Clone)]
 pub enum Side {
     Buy,
     Sell,
@@ -11,7 +15,7 @@ pub enum Side {
 
 pub enum OrderRequest {
     NewOrder {
-        client_order_id: String,
+        client_order_id: ClOrdId,
         side: Side,
         qty: u32,
         limit_price: Option<f32>,
@@ -28,6 +32,7 @@ pub enum OrderEvent {
     OrderRequestRejected,
 }
 
+#[derive(Clone)]
 pub enum OrderStatus {
     New,
     Working,
@@ -37,14 +42,31 @@ pub enum OrderStatus {
     Executed,
 }
 
+#[derive(Clone)]
 pub struct Order {
-    pub client_order_id: String,
+    pub client_order_id: ClOrdId,
     pub order_id: Option<u64>,
     pub side: Side,
     pub requested_qty: u32,
     pub filled_qty: u32,
     pub last_event_id: Option<u64>,
     pub status: OrderStatus,
+}
+
+pub struct OrderStore {
+    orders: HashMap<String, Order>,
+}
+
+impl OrderStore {
+    pub async fn save(&mut self, order: Order) -> Result<(), Err> {
+        self.orders.insert(order.client_order_id.clone(), order);
+        Ok(())
+    }
+
+    pub async fn load(&self, client_order_id: &ClOrdId) -> Result<Option<Order>, Err> {
+        let order = self.orders.get(client_order_id).cloned();
+        Ok(order)
+    }
 }
 
 #[tokio::main]

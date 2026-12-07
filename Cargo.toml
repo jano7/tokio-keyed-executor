@@ -17,10 +17,14 @@ all-features = true
 stream = ["dep:tokio-stream"]
 
 [dependencies]
-hashbrown = { version = "0.17.2", default-features = false, features = ["default-hasher", "inline-more"] }
-tokio = { version = "1.54.1", features = ["full"] }
+hashbrown = { version = "0.17.2", default-features = false, features = [
+    "default-hasher",
+    "inline-more",
+] }
+tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
 tokio-stream = { version = "0.1", optional = true }
 
 [dev-dependencies]
 confluent-kafka = "1.0.1"
 testcontainers-modules = { version = "0.15.0", features = ["kafka"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }

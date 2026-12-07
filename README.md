@@ -6,47 +6,6 @@ The inspiration comes from my earlier Java implementation of a [Key Sequential E
 
 **This library is a work in progress.**
 
-## Installation
-
-Use Rust 1.88 or later. The stream example requires the `stream` feature and `tokio-stream`. For channel input alone, omit both.
-
-```toml
-[dependencies]
-tokio-keyed-executor = { version = "0.1.0", features = ["stream"] }
-tokio = { version = "1", features = ["macros", "rt", "sync"] }
-tokio-stream = "0.1"
-```
-
-## Process a stream
-
-Call `keyed_map` on a stream of `(key, value)` pairs inside a Tokio runtime. The task receives the value. Include the key in the value if you need it in the result. Results for different keys can arrive in any order.
-
-```rust
-# #[cfg(not(feature = "stream"))]
-# fn main() {}
-# #[cfg(feature = "stream")]
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
-    use std::collections::HashMap;
-    use tokio_keyed_executor::KeyedStreamExt;
-    use tokio_stream::{self as stream, StreamExt};
-
-    let events = [("A", "create"), ("B", "create"), ("A", "amend")];
-    let mut results = stream::iter(events)
-        .map(|(id, event)| (id, (id, event)))
-        .keyed_map(|event| async move { Ok::<_, ()>(event) });
-
-    let mut history = HashMap::new();
-    while let Some(result) = results.next().await {
-        let (id, event) = result.unwrap();
-        history.entry(id).or_insert_with(Vec::new).push(event);
-    }
-
-    assert_eq!(history["A"], ["create", "amend"]);
-    assert_eq!(history["B"], ["create"]);
-}
-```
-
 ## Process channel input
 
 Call `keyed_executor(task, input, output)` to start the executor in the background. The output receives one `Result` for each item while it stays open. Return `Err` if a task fails. The worker sends the error and proceeds to the next item for that key. A panic can stop the worker and leave the executor waiting for it.
@@ -98,6 +57,17 @@ Use `keyed_map_with_limits(task, max_in_flight, worker_shutdown_timeout)` for a 
 To finish all work, end the input and keep reading results until the output ends. For `mpsc` input, drop all input senders. To stop reading input early, drop the mapped stream or close the output receiver. Work already in progress can continue.
 
 `worker_shutdown_timeout` sets how long the executor waits for workers to stop before it aborts them. The default is `None`. If input ends and output stays open, the executor waits for all results before it starts this timeout.
+
+## Installation
+
+Use Rust 1.88 or later. Streaming requires the `stream` feature and `tokio-stream` dependency. If you do not need streaming, you can drop both.
+
+```toml
+[dependencies]
+tokio-keyed-executor = { version = "0.1.0", features = ["stream"] }
+tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
+tokio-stream = "0.1"
+```
 
 ## License
 
