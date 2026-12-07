@@ -5,6 +5,8 @@
 //!
 //! Tasks with the same key run one at a time, in input order.
 //! Tasks with different keys can run concurrently.
+//! When a task returns an error, the executor emits that error and skips
+//! all subsequent inputs for the same key, including any already queued.
 //!
 //! Use [`keyed_executor()`] to process keyed input.
 #![cfg_attr(
@@ -19,10 +21,10 @@
 //! the input source, even if all execution slots are in use. Dropping the
 //! mapped output stream also sends this signal.
 //!
-//! To process every message, end the input and keep consuming results.
+//! To drain the executor, end the input and keep consuming results.
 //! When the executor reads the end of input, it drops the source. While the
-//! output remains open, workers finish all queued and running tasks and write
-//! their results.
+//! output remains open, workers finish the remaining tasks for healthy keys
+//! and write their results.
 //!
 //! The `worker_shutdown_timeout` applies when the executor waits for workers
 //! to stop. If the input ends and the output stays open, this timeout starts

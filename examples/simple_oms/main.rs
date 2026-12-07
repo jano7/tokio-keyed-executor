@@ -1,10 +1,17 @@
+mod exchange;
+
 use confluent_kafka::{
     common::serialization::StringDeserializer,
     consumer::{Consumer, ConsumerConfig, KafkaConsumer},
 };
+pub use exchange::Exchange;
 use std::{collections::HashMap, time::Duration};
 
 type ClOrdId = String;
+type OrdId = u32;
+type EventId = u64;
+type Qty = u32;
+type Px = f32;
 type Err = String;
 
 #[derive(Clone)]
@@ -17,19 +24,54 @@ pub enum OrderRequest {
     NewOrder {
         client_order_id: ClOrdId,
         side: Side,
-        qty: u32,
-        limit_price: Option<f32>,
+        quantity: Qty,
+        limit_price: Option<Px>,
     },
-    OrderAmend,
-    OrderCancel,
+    OrderAmend {
+        client_order_id: ClOrdId,
+        order_id: OrdId,
+        quantity: Option<Qty>,
+        limit_price: Option<Px>,
+    },
+    OrderCancel {
+        client_order_id: ClOrdId,
+        order_id: OrdId,
+    },
 }
 
 pub enum OrderEvent {
-    OrderAccepted,
-    OrderAmended,
-    OrderCanceled,
-    OrderExecuted,
-    OrderRequestRejected,
+    OrderAccepted {
+        event_id: EventId,
+        client_order_id: ClOrdId,
+        order_id: OrdId,
+    },
+    OrderAmended {
+        event_id: EventId,
+        client_order_id: ClOrdId,
+        order_id: OrdId,
+        new_order_id: OrdId,
+        new_requested_quantity: Qty,
+        new_limit_price: Option<Px>,
+    },
+    OrderCanceled {
+        event_id: EventId,
+        client_order_id: ClOrdId,
+        order_id: OrdId,
+    },
+    OrderExecuted {
+        event_id: EventId,
+        client_order_id: ClOrdId,
+        order_id: OrdId,
+        fill_quantity: Qty,
+        remaining_quantity: Qty,
+        price: Px,
+    },
+    OrderRequestRejected {
+        event_id: EventId,
+        client_order_id: ClOrdId,
+        order_id: Option<OrdId>,
+        reason: String,
+    },
 }
 
 #[derive(Clone)]
@@ -39,17 +81,17 @@ pub enum OrderStatus {
     Cancelling,
     Amending,
     Cancelled,
-    Executed,
+    Filled,
 }
 
 #[derive(Clone)]
 pub struct Order {
     pub client_order_id: ClOrdId,
-    pub order_id: Option<u64>,
+    pub order_id: Option<OrdId>,
     pub side: Side,
-    pub requested_qty: u32,
-    pub filled_qty: u32,
-    pub last_event_id: Option<u64>,
+    pub requested_qty: Qty,
+    pub filled_qty: Qty,
+    pub last_event_id: Option<EventId>,
     pub status: OrderStatus,
 }
 

@@ -45,6 +45,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
     ///
     /// Different keys may run concurrently. The closure receives only the value
     /// from each `(key, value)` pair, and the output stream yields its results.
+    /// After yielding an error, the stream skips later inputs for that key.
     fn keyed_map<F, Fut, Out, Err>(
         self,
         f: F,

@@ -8,7 +8,7 @@ The inspiration comes from my earlier Java implementation of a [Key Sequential E
 
 ## Process channel input
 
-Call `keyed_executor(task, input, output)` to start the executor in the background. The output receives one `Result` for each item while it stays open. Return `Err` if a task fails. The worker sends the error and proceeds to the next item for that key. A panic can stop the worker and leave the executor waiting for it.
+Call `keyed_executor(task, input, output)` to start the executor in the background. Return `Err` if a task fails. The worker sends the error once. The executor skips all later items for that key, including queued items, and continues processing other keys. A panic can stop the worker and leave the executor waiting for it.
 
 ```rust
 use tokio::sync::mpsc;
@@ -29,7 +29,6 @@ async fn main() {
     drop(sender);
 
     assert!(results.recv().await.unwrap().is_err());
-    assert_eq!(results.recv().await, Some(Ok(42)));
     assert_eq!(results.recv().await, None);
 }
 ```
