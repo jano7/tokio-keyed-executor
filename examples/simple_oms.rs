@@ -1,5 +1,8 @@
 use confluent_kafka::{
-    common::serialization::StringDeserializer,
+    common::{
+        Error as KafkaError,
+        serialization::{Deserializer, StringDeserializer},
+    },
     consumer::{Consumer, ConsumerConfig, KafkaConsumer},
 };
 use serde::Deserialize;
@@ -12,7 +15,7 @@ type Quantity = i32;
 type Price = f32;
 type Error = String;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub enum OrderEvent {
     OrderAccepted { event_sequence: u64, order_id: OrderId, quantity: Quantity },
     OrderAmended { event_sequence: u64, order_id: OrderId, new_quantity: Quantity },
@@ -40,14 +43,22 @@ impl OrderEvent {
     }
 }
 
-#[derive(Clone)]
+pub struct OrderEventDeserializer;
+
+impl Deserializer<OrderEvent> for OrderEventDeserializer {
+    async fn deserialize(&self, topic: &str, data: &[u8]) -> Result<OrderEvent, KafkaError> {
+        serde_json::from_slice(data).map_err(|err| KafkaError::serialization(format!("invalid order event on topic {topic}: {err}")))
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum OrderStatus {
     Working,
     Cancelled,
     Filled,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Order {
     pub order_id: OrderId,
     pub status: OrderStatus,
@@ -59,6 +70,9 @@ pub struct Order {
 
 pub fn apply_event(order: Option<Order>, event: OrderEvent) -> Result<Order, Error> {
     match (order, event) {
+        (Some(order), event) if order.event_sequence >= event.event_sequence() => {
+            Err(format!("event {} already processed for order {}", event.event_sequence(), order.order_id))
+        }
         (Some(order), event) if order.order_id != event.order_id() => Err(format!("order {} but event for order {}", order.order_id, event.order_id())),
         (None, OrderEvent::OrderAccepted { order_id, quantity, event_sequence }) => {
             Ok(Order { order_id, status: OrderStatus::Working, quantity, filled_quantity: 0, avg_price: 0.0, event_sequence })
@@ -74,7 +88,9 @@ pub fn apply_event(order: Option<Order>, event: OrderEvent) -> Result<Order, Err
         (Some(order), OrderEvent::OrderCanceled { event_sequence, .. }) if order.filled_quantity == 0 => {
             Ok(Order { status: OrderStatus::Cancelled, event_sequence, ..order })
         }
-        (Some(order), OrderEvent::OrderCanceled { event_sequence, .. }) => Ok(Order { status: OrderStatus::Filled, event_sequence, ..order }),
+        (Some(order), OrderEvent::OrderCanceled { event_sequence, .. }) => {
+            Ok(Order { status: OrderStatus::Filled, quantity: order.filled_quantity, event_sequence, ..order })
+        }
         (Some(order), OrderEvent::OrderExecuted { event_sequence, fill_quantity, price, .. }) => {
             let filled_quantity = order.filled_quantity + fill_quantity;
             let status = if order.quantity == fill_quantity { OrderStatus::Filled } else { OrderStatus::Working };
@@ -101,31 +117,42 @@ impl OrderStore {
     }
 }
 
+const POLL_TIMEOUT: Duration = Duration::from_millis(500);
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let props = HashMap::from([
         ("bootstrap.servers".to_string(), "localhost:9092".to_string()),
-        ("group.id".to_string(), "my-group".to_string()),
+        ("group.id".to_string(), "oms".to_string()),
         ("group.protocol".to_string(), "consumer".to_string()),
         ("auto.offset.reset".to_string(), "earliest".to_string()),
         ("enable.auto.commit".to_string(), "false".to_string()),
     ]);
     let config = ConsumerConfig::new(&props)?;
-    let mut consumer = KafkaConsumer::<String, String>::new(config, StringDeserializer::new(), StringDeserializer::new())?;
+    let mut consumer = KafkaConsumer::new(config, StringDeserializer::new(), OrderEventDeserializer)?;
 
-    consumer.subscribe_with_topics(vec!["my-topic".to_string()]).await?;
+    consumer.subscribe_with_topics(vec!["order-event".to_string()]).await?;
 
     let order_store = Arc::new(OrderStore::default());
 
     let (sender, input) = mpsc::unbounded_channel();
-    let (output, mut _results) = mpsc::unbounded_channel();
+    let (output, mut completed) = mpsc::unbounded_channel();
     keyed_executor(
         move |event: OrderEvent| {
+            println!("event received: {event:?}");
             let order_store = order_store.clone();
             async move {
                 let order = order_store.load(&event.order_id()).await?;
-                let order = apply_event(order, event)?;
-                order_store.save(order).await
+                match apply_event(order, event) {
+                    Ok(order) => {
+                        println!("order updated: {order:?}");
+                        order_store.save(order).await
+                    }
+                    Err(err) => {
+                        println!("{err}");
+                        Ok(())
+                    }
+                }
             }
         },
         input,
@@ -133,13 +160,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     loop {
-        let records = consumer.poll(Duration::from_millis(500)).await?;
-        for record in &records {
-            let value = record.value().ok_or("order event record has no value")?;
-            let event: OrderEvent = serde_json::from_str(value)?;
+        let events = consumer.poll(POLL_TIMEOUT).await?;
+        for event in &events {
+            let event = event.value().ok_or("order event record has no value")?.clone();
             sender.send((event.order_id(), event))?;
         }
-        if !records.is_empty() {
+        for _ in 0..events.count() {
+            match completed.recv().await {
+                Some(Err(err)) => return Err(err.into()),
+                None => break,
+                _ => {}
+            }
+        }
+        if !events.is_empty() {
             consumer.commit_async().await?;
         }
     }
