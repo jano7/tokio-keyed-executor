@@ -9,10 +9,7 @@
 //! all subsequent inputs for the same key, including any already queued.
 //!
 //! Use [`keyed_executor()`] to process keyed input.
-#![cfg_attr(
-    feature = "stream",
-    doc = "Use [`KeyedStreamExt`] to process a stream."
-)]
+#![cfg_attr(feature = "stream", doc = "Use [`KeyedStreamExt`] to process a stream.")]
 //!
 //! # Shutdown
 //!

@@ -14,9 +14,7 @@ struct StreamInput<S> {
 
 impl<S> StreamInput<S> {
     fn new(stream: S) -> Self {
-        Self {
-            stream: Box::pin(stream),
-        }
+        Self { stream: Box::pin(stream) }
     }
 }
 
@@ -46,10 +44,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
     /// Different keys may run concurrently. The closure receives only the value
     /// from each `(key, value)` pair, and the output stream yields its results.
     /// After yielding an error, the stream skips later inputs for that key.
-    fn keyed_map<F, Fut, Out, Err>(
-        self,
-        f: F,
-    ) -> impl Stream<Item = Result<Out, Err>> + Unpin + Send
+    fn keyed_map<F, Fut, Out, Err>(self, f: F) -> impl Stream<Item = Result<Out, Err>> + Unpin + Send
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
@@ -99,12 +94,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         F: FnMut(In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
-        self.keyed_map_with_limits_and_hasher(
-            f,
-            max_in_flight,
-            worker_shutdown_timeout,
-            DefaultHashBuilder::default(),
-        )
+        self.keyed_map_with_limits_and_hasher(f, max_in_flight, worker_shutdown_timeout, DefaultHashBuilder::default())
     }
 
     /// Uses the limits from [`keyed_map_with_limits`](Self::keyed_map_with_limits)
@@ -127,14 +117,7 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let (output_writer, output_reader) = mpsc::channel(OUTPUT_BUFFER_SIZE);
-        keyed_executor_with_limits_and_hasher(
-            f,
-            StreamInput::new(self),
-            output_writer,
-            max_in_flight,
-            worker_shutdown_timeout,
-            hash_builder,
-        );
+        keyed_executor_with_limits_and_hasher(f, StreamInput::new(self), output_writer, max_in_flight, worker_shutdown_timeout, hash_builder);
         ReceiverStream::new(output_reader)
     }
 }
@@ -172,13 +155,7 @@ mod tests {
         let input = iter([("a", 1), ("a", 2)]);
 
         // When the stream processes two items with the same key
-        let results = input
-            .keyed_map_with_hasher(
-                |value| std::future::ready(Ok::<_, ()>(value)),
-                RecordingBuilder(used.clone()),
-            )
-            .collect::<Vec<_>>()
-            .await;
+        let results = input.keyed_map_with_hasher(|value| std::future::ready(Ok::<_, ()>(value)), RecordingBuilder(used.clone())).collect::<Vec<_>>().await;
 
         // Then the executor uses the builder and returns both items in order
         assert!(used.load(Ordering::Relaxed));
@@ -203,15 +180,10 @@ mod tests {
         });
 
         // When the consumer reads the mapped stream to its end
-        let results = timeout(Duration::from_secs(2), mapped.collect::<Vec<_>>())
-            .await
-            .unwrap();
+        let results = timeout(Duration::from_secs(2), mapped.collect::<Vec<_>>()).await.unwrap();
 
         // Then each key keeps its original order and all results arrive
-        let (a, b): (Vec<_>, Vec<_>) = results
-            .into_iter()
-            .map(Result::unwrap)
-            .partition(|value| *value != 4);
+        let (a, b): (Vec<_>, Vec<_>) = results.into_iter().map(Result::unwrap).partition(|value| *value != 4);
         assert_eq!(a, [2, 6]);
         assert_eq!(b, [4]);
     }
@@ -224,9 +196,7 @@ mod tests {
         let input = iter([()]).map(move |()| ((), sender.subscribe()));
 
         // When the last task waits for the source to release the sender
-        let mapped = input.keyed_map(|mut receiver| async move {
-            Ok::<_, ()>(receiver.recv().await.unwrap_err())
-        });
+        let mapped = input.keyed_map(|mut receiver| async move { Ok::<_, ()>(receiver.recv().await.unwrap_err()) });
         let results = timeout(Duration::from_secs(1), mapped.collect::<Vec<_>>()).await;
 
         // Then the task observes the closed channel and the mapped stream ends
@@ -237,8 +207,7 @@ mod tests {
     async fn dropping_the_mapped_stream_releases_an_idle_source() {
         // Given an open source that has produced one result
         let (sender, input) = mpsc::channel(1);
-        let mut mapped =
-            ReceiverStream::new(input).keyed_map(|value| std::future::ready(Ok::<_, ()>(value)));
+        let mut mapped = ReceiverStream::new(input).keyed_map(|value| std::future::ready(Ok::<_, ()>(value)));
         sender.send(("a", 1)).await.unwrap();
         assert_eq!(mapped.next().await, Some(Ok(1)));
 
@@ -246,8 +215,6 @@ mod tests {
         drop(mapped);
 
         // Then the executor releases the source
-        timeout(Duration::from_secs(20), sender.closed())
-            .await
-            .unwrap();
+        timeout(Duration::from_secs(20), sender.closed()).await.unwrap();
     }
 }

@@ -6,29 +6,17 @@ pub trait InputReader<Key, In> {
     /// Return zero for a zero limit or at the end of input.
     /// The executor runs one read at a time. A cancelled read must leave the buffer
     /// unchanged and allow the next read to continue without losing or duplicating items.
-    fn read(
-        &mut self,
-        buffer: &mut Vec<(Key, In)>,
-        limit: usize,
-    ) -> impl Future<Output = usize> + Send;
+    fn read(&mut self, buffer: &mut Vec<(Key, In)>, limit: usize) -> impl Future<Output = usize> + Send;
 }
 
 impl<Key: Send, In: Send> InputReader<Key, In> for mpsc::Receiver<(Key, In)> {
-    fn read(
-        &mut self,
-        buffer: &mut Vec<(Key, In)>,
-        limit: usize,
-    ) -> impl Future<Output = usize> + Send {
+    fn read(&mut self, buffer: &mut Vec<(Key, In)>, limit: usize) -> impl Future<Output = usize> + Send {
         self.recv_many(buffer, limit)
     }
 }
 
 impl<Key: Send, In: Send> InputReader<Key, In> for mpsc::UnboundedReceiver<(Key, In)> {
-    fn read(
-        &mut self,
-        buffer: &mut Vec<(Key, In)>,
-        limit: usize,
-    ) -> impl Future<Output = usize> + Send {
+    fn read(&mut self, buffer: &mut Vec<(Key, In)>, limit: usize) -> impl Future<Output = usize> + Send {
         self.recv_many(buffer, limit)
     }
 }

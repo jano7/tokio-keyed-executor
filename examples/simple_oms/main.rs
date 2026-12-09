@@ -1,112 +1,79 @@
-mod exchange;
-
 use confluent_kafka::{
     common::serialization::StringDeserializer,
     consumer::{Consumer, ConsumerConfig, KafkaConsumer},
 };
-pub use exchange::Exchange;
 use std::{collections::HashMap, time::Duration};
+use tokio::sync::mpsc;
+use tokio_keyed_executor::keyed_executor;
 
-type ClOrdId = String;
-type OrdId = u32;
-type EventId = u64;
-type Qty = u32;
-type Px = f32;
-type Err = String;
+type OrderId = u32;
+type Quantity = i32;
+type Price = f32;
+type Error = String;
 
 #[derive(Clone)]
-pub enum Side {
-    Buy,
-    Sell,
-}
-
-pub enum OrderRequest {
-    NewOrder {
-        client_order_id: ClOrdId,
-        side: Side,
-        quantity: Qty,
-        limit_price: Option<Px>,
-    },
-    OrderAmend {
-        client_order_id: ClOrdId,
-        order_id: OrdId,
-        quantity: Option<Qty>,
-        limit_price: Option<Px>,
-    },
-    OrderCancel {
-        client_order_id: ClOrdId,
-        order_id: OrdId,
-    },
-}
-
 pub enum OrderEvent {
-    OrderAccepted {
-        event_id: EventId,
-        client_order_id: ClOrdId,
-        order_id: OrdId,
-    },
-    OrderAmended {
-        event_id: EventId,
-        client_order_id: ClOrdId,
-        order_id: OrdId,
-        new_order_id: OrdId,
-        new_requested_quantity: Qty,
-        new_limit_price: Option<Px>,
-    },
-    OrderCanceled {
-        event_id: EventId,
-        client_order_id: ClOrdId,
-        order_id: OrdId,
-    },
-    OrderExecuted {
-        event_id: EventId,
-        client_order_id: ClOrdId,
-        order_id: OrdId,
-        fill_quantity: Qty,
-        remaining_quantity: Qty,
-        price: Px,
-    },
-    OrderRequestRejected {
-        event_id: EventId,
-        client_order_id: ClOrdId,
-        order_id: Option<OrdId>,
-        reason: String,
-    },
+    OrderAccepted { event_sequence: u64, order_id: OrderId, quantity: Quantity },
+    OrderAmended { event_sequence: u64, order_id: OrderId, new_quantity: Quantity },
+    OrderCanceled { event_sequence: u64, order_id: OrderId },
+    OrderExecuted { event_sequence: u64, order_id: OrderId, fill_quantity: Quantity, price: Price },
 }
 
 #[derive(Clone)]
 pub enum OrderStatus {
-    New,
     Working,
-    Cancelling,
-    Amending,
     Cancelled,
     Filled,
 }
 
 #[derive(Clone)]
 pub struct Order {
-    pub client_order_id: ClOrdId,
-    pub order_id: Option<OrdId>,
-    pub side: Side,
-    pub requested_qty: Qty,
-    pub filled_qty: Qty,
-    pub last_event_id: Option<EventId>,
+    pub order_id: OrderId,
     pub status: OrderStatus,
+    pub quantity: Quantity,
+    pub filled_quantity: Quantity,
+    pub avg_price: Price,
+    pub event_sequence: u64,
+}
+
+pub fn apply_event(order: Option<Order>, event: OrderEvent) -> Result<Order, Error> {
+    match (order, event) {
+        (None, OrderEvent::OrderAccepted { order_id, quantity, event_sequence }) => {
+            Ok(Order { order_id, status: OrderStatus::Working, quantity, filled_quantity: 0, avg_price: 0.0, event_sequence })
+        }
+        (None, OrderEvent::OrderAmended { order_id, .. } | OrderEvent::OrderCanceled { order_id, .. } | OrderEvent::OrderExecuted { order_id, .. }) => {
+            Err(format!("order {order_id} does not exist"))
+        }
+        (Some(_), OrderEvent::OrderAccepted { order_id, .. }) => Err(format!("order {order_id} already exists")),
+        (Some(order), OrderEvent::OrderAmended { event_sequence, new_quantity, .. }) if order.filled_quantity == new_quantity => {
+            Ok(Order { status: OrderStatus::Filled, quantity: new_quantity, event_sequence, ..order })
+        }
+        (Some(order), OrderEvent::OrderAmended { event_sequence, new_quantity, .. }) => Ok(Order { quantity: new_quantity, event_sequence, ..order }),
+        (Some(order), OrderEvent::OrderCanceled { event_sequence, .. }) if order.filled_quantity == 0 => {
+            Ok(Order { status: OrderStatus::Cancelled, event_sequence, ..order })
+        }
+        (Some(order), OrderEvent::OrderCanceled { event_sequence, .. }) => Ok(Order { status: OrderStatus::Filled, event_sequence, ..order }),
+        (Some(order), OrderEvent::OrderExecuted { event_sequence, fill_quantity, price, .. }) => {
+            let filled_quantity = order.filled_quantity + fill_quantity;
+            let status = if order.quantity == fill_quantity { OrderStatus::Filled } else { OrderStatus::Working };
+            let avg_price = (order.filled_quantity as Price * order.avg_price + fill_quantity as Price * price) / filled_quantity as Price;
+            Ok(Order { status, filled_quantity, avg_price, event_sequence, ..order })
+        }
+    }
 }
 
 pub struct OrderStore {
-    orders: HashMap<String, Order>,
+    orders: HashMap<OrderId, Order>,
 }
 
 impl OrderStore {
-    pub async fn save(&mut self, order: Order) -> Result<(), Err> {
-        self.orders.insert(order.client_order_id.clone(), order);
+    pub async fn save(&mut self, order: Order) -> Result<(), Error> {
+        self.orders.insert(order.order_id, order);
         Ok(())
     }
 
-    pub async fn load(&self, client_order_id: &ClOrdId) -> Result<Option<Order>, Err> {
-        let order = self.orders.get(client_order_id).cloned();
+    pub async fn load(&self, order_id: &OrderId) -> Result<Option<Order>, Error> {
+        let order = self.orders.get(order_id).cloned();
         Ok(order)
     }
 }
@@ -114,37 +81,34 @@ impl OrderStore {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let props = HashMap::from([
-        (
-            "bootstrap.servers".to_string(),
-            "localhost:9092".to_string(),
-        ),
+        ("bootstrap.servers".to_string(), "localhost:9092".to_string()),
         ("group.id".to_string(), "my-group".to_string()),
         ("group.protocol".to_string(), "consumer".to_string()),
         ("auto.offset.reset".to_string(), "earliest".to_string()),
         ("enable.auto.commit".to_string(), "false".to_string()),
     ]);
     let config = ConsumerConfig::new(&props)?;
-    let mut consumer = KafkaConsumer::<String, String>::new(
-        config,
-        StringDeserializer::new(),
-        StringDeserializer::new(),
-    )?;
+    let mut consumer = KafkaConsumer::<String, String>::new(config, StringDeserializer::new(), StringDeserializer::new())?;
 
-    consumer
-        .subscribe_with_topics(vec!["my-topic".to_string()])
-        .await?;
+    consumer.subscribe_with_topics(vec!["my-topic".to_string()]).await?;
+
+    let (sender, input) = mpsc::unbounded_channel();
+    let (output, mut _results) = mpsc::unbounded_channel();
+    keyed_executor(
+        move |value: String| {
+            async move {
+                // println!("processing {value} with counter {counter}");
+                Ok::<_, String>(value)
+            }
+        },
+        input,
+        output,
+    );
 
     loop {
         let records = consumer.poll(Duration::from_millis(500)).await?;
         for record in &records {
-            println!(
-                "{} [{}] at offset {}: key={:?} value={:?}",
-                record.topic(),
-                record.partition(),
-                record.offset(),
-                record.key(),
-                record.value()
-            );
+            let _ = sender.send((record.key().cloned(), record.value().unwrap().clone()));
         }
         if !records.is_empty() {
             consumer.commit_async().await?;

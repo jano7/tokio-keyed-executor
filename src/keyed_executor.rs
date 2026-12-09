@@ -17,11 +17,7 @@ where
     Key: Send + 'static,
     In: Send + 'static,
 {
-    fn new<Out, Err, Task, Fut>(
-        mut task: Task,
-        completed: mpsc::UnboundedSender<Key>,
-        mut output: impl OutputWriter<Out, Err> + Send + 'static,
-    ) -> Self
+    fn new<Out, Err, Task, Fut>(mut task: Task, completed: mpsc::UnboundedSender<Key>, mut output: impl OutputWriter<Out, Err> + Send + 'static) -> Self
     where
         Out: Send,
         Err: Send,
@@ -40,11 +36,7 @@ where
                 let _ = completed.send(key);
             }
         });
-        Self {
-            sender,
-            handle,
-            queued: 0,
-        }
+        Self { sender, handle, queued: 0 }
     }
 
     fn send(&mut self, key: Key, value: In) {
@@ -96,14 +88,7 @@ pub fn keyed_executor_with_hasher<Key, In, Out, Err, Task, Fut>(
     Task: FnMut(In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
-    keyed_executor_with_limits_and_hasher(
-        task,
-        input,
-        output,
-        default_max_in_flight(),
-        None,
-        hash_builder,
-    );
+    keyed_executor_with_limits_and_hasher(task, input, output, default_max_in_flight(), None, hash_builder);
 }
 
 /// `task` should never panic. Instead it should return an error in case of a failure.
@@ -121,14 +106,7 @@ pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
     Task: FnMut(In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
-    keyed_executor_with_limits_and_hasher(
-        task,
-        input,
-        output,
-        max_in_flight,
-        worker_shutdown_timeout,
-        DefaultHashBuilder::default(),
-    );
+    keyed_executor_with_limits_and_hasher(task, input, output, max_in_flight, worker_shutdown_timeout, DefaultHashBuilder::default());
 }
 
 /// Uses the limits from [`keyed_executor_with_limits`] and a custom [`BuildHasher`].
@@ -149,18 +127,14 @@ pub fn keyed_executor_with_limits_and_hasher<Key, In, Out, Err, Task, Fut>(
     Task: FnMut(In) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
-    assert!(
-        max_in_flight >= 2,
-        "max_in_flight must be at least 2 (got {max_in_flight})"
-    );
+    assert!(max_in_flight >= 2, "max_in_flight must be at least 2 (got {max_in_flight})");
     let (completed, mut completed_recv) = mpsc::unbounded_channel();
     let mut available_workers = Vec::with_capacity(max_in_flight);
     for _ in 0..max_in_flight {
         available_workers.push(Worker::new(task.clone(), completed.clone(), output.clone()));
     }
     let mut waiting_for_completion = 0usize;
-    let mut active_workers =
-        HashMap::<Key, Worker<Key, In>, _>::with_capacity_and_hasher(max_in_flight, hash_builder);
+    let mut active_workers = HashMap::<Key, Worker<Key, In>, _>::with_capacity_and_hasher(max_in_flight, hash_builder);
 
     tokio::spawn(async move {
         let mut batch = Vec::with_capacity(max_in_flight);
@@ -202,23 +176,14 @@ pub fn keyed_executor_with_limits_and_hasher<Key, In, Out, Err, Task, Fut>(
             }
         }
         if let Some(worker_shutdown_timeout) = worker_shutdown_timeout {
-            let mut handles: Vec<_> = active_workers
-                .into_values()
-                .chain(available_workers)
-                .map(|worker| worker.handle)
-                .collect();
+            let mut handles: Vec<_> = active_workers.into_values().chain(available_workers).map(|worker| worker.handle).collect();
             timeout(worker_shutdown_timeout, async {
                 for handle in &mut handles {
                     let _ = handle.await;
                 }
             })
             .await
-            .unwrap_or_else(|_| {
-                handles
-                    .into_iter()
-                    .filter(|handle| !handle.is_finished())
-                    .for_each(|handle| handle.abort())
-            });
+            .unwrap_or_else(|_| handles.into_iter().filter(|handle| !handle.is_finished()).for_each(|handle| handle.abort()));
         }
     });
 }
@@ -301,17 +266,8 @@ mod tests {
         drop(sender);
 
         // Then B can finish, but input after the third A must wait for capacity
-        assert_eq!(
-            timeout(Duration::from_secs(1), results.recv())
-                .await
-                .unwrap(),
-            Some(Ok(4))
-        );
-        assert!(
-            timeout(Duration::from_millis(20), results.recv())
-                .await
-                .is_err()
-        );
+        assert_eq!(timeout(Duration::from_secs(1), results.recv()).await.unwrap(), Some(Ok(4)));
+        assert!(timeout(Duration::from_millis(20), results.recv()).await.is_err());
         release.send(()).unwrap();
         let mut remaining = Vec::new();
         timeout(Duration::from_secs(1), async {
@@ -355,25 +311,12 @@ mod tests {
         }
 
         // Then the first two keys can start, and the third starts when one finishes
-        let mut first = timeout(Duration::from_secs(1), async {
-            [starts.recv().await.unwrap(), starts.recv().await.unwrap()]
-        })
-        .await
-        .unwrap();
+        let mut first = timeout(Duration::from_secs(1), async { [starts.recv().await.unwrap(), starts.recv().await.unwrap()] }).await.unwrap();
         first.sort_unstable();
         assert_eq!(first, [1, 2]);
-        assert!(
-            timeout(Duration::from_millis(20), starts.recv())
-                .await
-                .is_err()
-        );
+        assert!(timeout(Duration::from_millis(20), starts.recv()).await.is_err());
         releases.remove(0).send(()).unwrap();
-        assert_eq!(
-            timeout(Duration::from_secs(1), starts.recv())
-                .await
-                .unwrap(),
-            Some(3)
-        );
+        assert_eq!(timeout(Duration::from_secs(1), starts.recv()).await.unwrap(), Some(3));
         for release in releases {
             release.send(()).unwrap();
         }
@@ -384,11 +327,7 @@ mod tests {
         // Given: an executor that doubles its input
         let (sender, input) = mpsc::unbounded_channel();
         let (output, mut receiver) = mpsc::channel(1);
-        keyed_executor(
-            |value: u32| async move { Ok::<_, ()>(value * 2) },
-            input,
-            output,
-        );
+        keyed_executor(|value: u32| async move { Ok::<_, ()>(value * 2) }, input, output);
 
         // When: values are sent with three different keys
         sender.send(("first", 10)).unwrap();
@@ -415,17 +354,7 @@ mod tests {
         let (sender, input) = mpsc::channel(1);
         let (output, mut receiver) = mpsc::unbounded_channel::<Result<_, String>>();
         keyed_executor(|value: u32| async move { Ok(value * 2) }, input, output);
-        let inputs = [
-            ("first", 3),
-            ("second", 20),
-            ("third", 100),
-            ("first", 1),
-            ("second", 30),
-            ("third", 300),
-            ("first", 2),
-            ("second", 10),
-            ("third", 200),
-        ];
+        let inputs = [("first", 3), ("second", 20), ("third", 100), ("first", 1), ("second", 30), ("third", 300), ("first", 2), ("second", 10), ("third", 200)];
 
         // When: three values are sent for each key with other keys between them
         for (key, value) in inputs {
@@ -437,24 +366,13 @@ mod tests {
             let mut results = HashMap::<_, Vec<_>>::new();
             for _ in 0..inputs.len() {
                 let value = receiver.recv().await.unwrap().unwrap();
-                let (key, _) = inputs
-                    .iter()
-                    .copied()
-                    .find(|(_, input)| input * 2 == value)
-                    .unwrap();
+                let (key, _) = inputs.iter().copied().find(|(_, input)| input * 2 == value).unwrap();
                 results.entry(key).or_default().push(value);
             }
             results
         })
         .await
         .expect("all tasks must complete within one second");
-        assert_eq!(
-            results,
-            HashMap::from([
-                ("first", vec![6, 2, 4]),
-                ("second", vec![40, 60, 20]),
-                ("third", vec![200, 600, 400]),
-            ])
-        );
+        assert_eq!(results, HashMap::from([("first", vec![6, 2, 4]), ("second", vec![40, 60, 20]), ("third", vec![200, 600, 400]),]));
     }
 }
