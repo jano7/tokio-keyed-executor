@@ -7,7 +7,7 @@ use confluent_kafka::{
     producer::{KafkaProducer, Producer, ProducerConfig, ProducerRecord},
 };
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::HashMap, error::Error, sync::Arc, time::Duration};
 use testcontainers_modules::{
     kafka::apache::{KAFKA_PORT, Kafka},
     testcontainers::{ImageExt, runners::AsyncRunner},
@@ -18,7 +18,7 @@ use tokio_keyed_executor::keyed_executor;
 type OrderId = u32;
 type Quantity = i32;
 type Price = f32;
-type Error = String;
+type Err = String;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum OrderEvent {
@@ -83,7 +83,7 @@ pub struct Order {
     pub event_sequence: u64,
 }
 
-pub fn apply_event(order: Option<Order>, event: OrderEvent) -> Result<Order, Error> {
+pub fn apply_event(order: Option<Order>, event: OrderEvent) -> Result<Order, Err> {
     match (order, event) {
         (Some(order), event) if order.event_sequence >= event.event_sequence() => {
             Err(format!("event {} already processed for order {}", event.event_sequence(), order.order_id))
@@ -121,12 +121,12 @@ pub struct OrderStore {
 }
 
 impl OrderStore {
-    pub async fn save(&self, order: Order) -> Result<(), Error> {
+    pub async fn save(&self, order: Order) -> Result<(), Err> {
         self.orders.write().await.insert(order.order_id, order);
         Ok(())
     }
 
-    pub async fn load(&self, order_id: &OrderId) -> Result<Option<Order>, Error> {
+    pub async fn load(&self, order_id: &OrderId) -> Result<Option<Order>, Err> {
         let order = self.orders.read().await.get(order_id).cloned();
         Ok(order)
     }
@@ -134,7 +134,7 @@ impl OrderStore {
 
 const TOPIC: &str = "order-event";
 
-async fn publish_events(bootstrap_servers: &str, events: &[OrderEvent]) -> Result<(), Box<dyn std::error::Error>> {
+async fn publish_events(bootstrap_servers: &str, events: &[OrderEvent]) -> Result<(), Box<dyn Error>> {
     let props = HashMap::from([("bootstrap.servers".to_string(), bootstrap_servers.to_string())]);
     let producer = KafkaProducer::<String, OrderEvent>::new(ProducerConfig::new(&props)?, StringSerializer::new(), OrderEventSerializer)?;
     for event in events {
@@ -145,7 +145,7 @@ async fn publish_events(bootstrap_servers: &str, events: &[OrderEvent]) -> Resul
     Ok(())
 }
 
-async fn process_events(bootstrap_servers: &str, expected: usize) -> Result<(), Box<dyn std::error::Error>> {
+async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
     let props = HashMap::from([
         ("bootstrap.servers".to_string(), bootstrap_servers.to_string()),
         ("group.id".to_string(), "oms".to_string()),
@@ -164,12 +164,12 @@ async fn process_events(bootstrap_servers: &str, expected: usize) -> Result<(), 
     let (output, mut completed) = mpsc::unbounded_channel();
     keyed_executor(
         move |event: OrderEvent| {
-            println!("event received: {event:?}");
+            println!("{event:?}");
             let order_store = order_store.clone();
             async move {
                 let order = order_store.load(&event.order_id()).await?;
                 let order = apply_event(order, event)?;
-                println!("order updated: {order:?}");
+                println!("{order:?}");
                 order_store.save(order).await
             }
         },
@@ -177,8 +177,7 @@ async fn process_events(bootstrap_servers: &str, expected: usize) -> Result<(), 
         output,
     );
 
-    let mut processed = 0;
-    while processed < expected {
+    loop {
         let events = consumer.poll(Duration::from_millis(500)).await?;
         for event in &events {
             let event = event.value().ok_or("order event record has no value")?.clone();
@@ -186,28 +185,27 @@ async fn process_events(bootstrap_servers: &str, expected: usize) -> Result<(), 
         }
         for _ in 0..events.count() {
             completed.recv().await.ok_or("executor stopped before completing the batch")??;
-            processed += 1;
         }
         consumer.commit_async().await?;
     }
-    drop(sender);
-    consumer.close().await?;
-    Ok(())
+    // drop(sender);
+    // consumer.close().await?;
+    // Ok(())
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn Error>> {
     let kafka = Kafka::default().with_tag("4.0.1").start().await?;
     let bootstrap_servers = format!("{}:{}", kafka.get_host().await?, kafka.get_host_port_ipv4(KAFKA_PORT).await?);
 
     let events = [
         OrderEvent::OrderAccepted { order_id: 1, event_sequence: 1, quantity: 100 },
-        OrderEvent::OrderAccepted { order_id: 2, event_sequence: 1, quantity: 50 },
-        OrderEvent::OrderAmended { order_id: 1, event_sequence: 2, new_quantity: 80 },
-        OrderEvent::OrderCanceled { order_id: 2, event_sequence: 2 },
-        OrderEvent::OrderExecuted { order_id: 1, event_sequence: 3, fill_quantity: 80, price: 12.50 },
+        OrderEvent::OrderAccepted { order_id: 2, event_sequence: 2, quantity: 50 },
+        OrderEvent::OrderAmended { order_id: 1, event_sequence: 3, new_quantity: 80 },
+        OrderEvent::OrderCanceled { order_id: 2, event_sequence: 4 },
+        OrderEvent::OrderExecuted { order_id: 1, event_sequence: 5, fill_quantity: 80, price: 12.50 },
     ];
     publish_events(&bootstrap_servers, &events).await?;
-    tokio::time::timeout(Duration::from_secs(60), process_events(&bootstrap_servers, events.len())).await??;
-    Ok(())
+
+    tokio::time::timeout(Duration::from_secs(600), process_events(&bootstrap_servers)).await?
 }

@@ -68,6 +68,18 @@ tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
 tokio-stream = "0.1"
 ```
 
+## Run the `simple_oms` example
+
+`simple_oms` publishes order events to Kafka and uses the keyed executor to process each order's events in sequence. The example uses Testcontainers to start a Kafka broker, so it requires a running Docker-compatible daemon accessible to your user. This requirement applies only to running the example.
+
+From the repository root, run:
+
+```sh
+cargo run --example simple_oms
+```
+
+If startup fails with `SocketNotFoundError("/var/run/docker.sock")`, check that the daemon is running. If it uses a different socket, set `DOCKER_HOST` to that socket's `unix://` URI before running the example.
+
 ## License
 
 [MIT License][license-file]
