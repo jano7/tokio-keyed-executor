@@ -45,6 +45,7 @@ pub trait Source<Key, Value> {
     /// # Errors
     ///
     /// Return `Err` on a terminal read failure and leave `buffer` unchanged.
+    /// The executor aborts without calling [`Self::flush`].
     ///
     /// # Cancellation safety
     ///
@@ -54,29 +55,31 @@ pub trait Source<Key, Value> {
 
     /// Record successful processing of the oldest outstanding item for this key.
     ///
-    /// Called once per successful task. For each key, report successes in the
-    /// order the items were read. For example, if the keys are `A, B, A`, the
-    /// notification for `B` can arrive first, but the first notification for
-    /// `A` always refers to the first `A`.
+    /// Called once for each successfully processed item. For each key,
+    /// notifications arrive in the order the items were read. For example,
+    /// if the keys are `A, B, A`, the notification for `B` can arrive first,
+    /// but the first notification for `A` always refers to the first `A`.
     ///
     /// The default implementation does nothing.
     fn on_processed(&mut self, _key: &Key) {}
 
     /// Persist pending acknowledgements recorded by [`Self::on_processed`].
     ///
-    /// Called only once at graceful shutdown of the keyed executor when it waits
-    /// for outstanding tasks to finish and before awaiting this method and at last
-    /// dropping the source.
-    /// 
+    /// Called exactly once during graceful shutdown, after all outstanding
+    /// tasks have completed and their successes have been reported through
+    /// [`Self::on_processed`]. The executor awaits this method before dropping
+    /// the source. If [`Self::read_batch`] returns `Err`, the executor aborts
+    /// without calling this method.
+    ///
     /// The default implementation does nothing and succeeds.
     ///
     /// # Errors
     ///
     /// Return `Err` if the source cannot persist the pending acknowledgements.
-    /// 
+    ///
     /// # Cancellation safety
-    /// 
-    /// The implementation does not have to be cancel-safe.
+    ///
+    /// This method need not be cancellation-safe.
     fn flush(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async { Ok(()) }
     }
