@@ -32,11 +32,12 @@
 mod io;
 mod keyed_executor;
 pub mod keyed_executor2;
-pub mod source;
+mod source;
 #[cfg(feature = "stream")]
 mod stream;
 
 pub use io::*;
 pub use keyed_executor::*;
+pub use source::*;
 #[cfg(feature = "stream")]
 pub use stream::KeyedStreamExt;
