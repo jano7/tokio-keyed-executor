@@ -1,18 +1,59 @@
 use crate::InputReader;
 use hashbrown::{HashMap, hash_map::EntryRef};
-use std::hash::{BuildHasher, Hash};
+use std::{
+    error::Error,
+    fmt::{Debug, Display},
+    hash::{BuildHasher, Hash},
+};
 use tokio::{
     sync::{mpsc, watch},
-    task::JoinSet,
+    task::{JoinError, JoinSet},
 };
 
-pub struct KeyedExecutor {
-    worker_tasks: JoinSet<Result<(), Err>>,
-    close_signal: watch::Sender<bool>,
+pub enum ExecutorError<Err> {
+    Task(Err),
+    Worker(JoinError),
+    Abort,
 }
 
-impl KeyedExecutor {
-    pub fn new<Key, In, Err, Task, Fut>(input: impl InputReader<Key, In> + Send + 'static, task: Task) -> Self
+impl<Err: Error + 'static> Error for ExecutorError<Err> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            ExecutorError::Task(err) => Some(err),
+            ExecutorError::Worker(err) => Some(err),
+            ExecutorError::Abort => None,
+        }
+    }
+}
+
+impl<Err: Error> Display for ExecutorError<Err> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Task(err) => write!(f, "task failed: {err}"),
+            Self::Worker(err) => write!(f, "worker failed: {err}"),
+            Self::Abort => f.write_str("executor aborted"),
+        }
+    }
+}
+
+impl<Err: Error> std::fmt::Debug for ExecutorError<Err> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Task(err) => f.debug_tuple("Task").field(err).finish(),
+            Self::Worker(err) => f.debug_tuple("Worker").field(err).finish(),
+            Self::Abort => write!(f, "Abort"),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct KeyedExecutor<Err> {
+    close_signal: watch::Sender<bool>,
+    closed_state: watch::Receiver<Result<(), ExecutorError<Err>>>,
+}
+
+impl<Err> KeyedExecutor<Err> {
+    pub fn start<Key, In, Task, Fut>(input: impl InputReader<Key, In> + Send + 'static, task: Task) -> Self
     where
         Key: Clone + Hash + Eq + Send + 'static,
         In: Send + 'static,
@@ -24,7 +65,7 @@ impl KeyedExecutor {
         todo!()
     }
 
-    pub fn with_limits_and_hasher<Key, In, Err, Task, Fut>(
+    pub fn start_with_limits_and_hasher<Key, In, Task, Fut>(
         mut input: impl InputReader<Key, In> + Send + 'static,
         task: Task,
         max_in_flight: usize,
@@ -33,12 +74,14 @@ impl KeyedExecutor {
     where
         Key: Clone + Hash + Eq + Send + 'static,
         In: Send + 'static,
-        Err: Send + 'static,
+        Err: Send + Sync + 'static,
         Task: FnMut(In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<(), Err>> + Send + 'static,
     {
         assert!(max_in_flight >= 2, "max_in_flight must be at least 2 (got {max_in_flight})");
         let (close_signal, mut closed) = watch::channel(false);
+        let (closed_sender, closed_state) = watch::channel(Ok(()));
+        closed.mark_unchanged();
         let (completed, mut completed_recv) = mpsc::unbounded_channel();
         let mut worker_tasks = JoinSet::new();
         let mut available_workers = Vec::with_capacity(max_in_flight);
@@ -54,7 +97,17 @@ impl KeyedExecutor {
                 let limit = max_in_flight - waiting_for_completion;
                 tokio::select! {
                     biased;
-                    _ = closed.changed(), if *closed.borrow() => break false,
+                    _ = closed.changed() => break false,
+                    task_closed = worker_tasks.join_next() => {
+                        let error = match task_closed {
+                            Some(Ok(Ok(()))) => break false,
+                            Some(Ok(Err(err))) => ExecutorError::Task(err),
+                            Some(Err(err)) => ExecutorError::Worker(err),
+                            None => break false,
+                        };
+                        let _ = closed_sender.send_replace(Err(error));
+                        break false
+                    },
                     Some(key) = completed_recv.recv() => {
                         waiting_for_completion = waiting_for_completion.saturating_sub(1);
                         if let EntryRef::Occupied(mut entry) = active_workers.entry_ref(&key)
@@ -82,19 +135,24 @@ impl KeyedExecutor {
                 for _ in 0..waiting_for_completion {
                     tokio::select! {
                         biased;
-                        // _ = output.closed() => break,
+                        Err(_) = closed.changed() => break,// not good
                         _ = completed_recv.recv() => {}
                     }
                 }
             }
         });
-        Self { worker_tasks, close_signal }
+        Self { close_signal, closed_state }
     }
-}
 
-impl Drop for KeyedExecutor {
-    fn drop(&mut self) {
-        todo!()
+    pub fn close(&self) {
+        self.close_signal.send_replace(true);
+    }
+
+    pub async fn closed(&mut self) -> Result<(), ExecutorError<Err>> {
+        match self.closed_state.wait_for(|state| state.is_err()).await {
+            Ok(_) => todo!(),
+            Err(_) => todo!(), //self.closed_state.borrow_and_update().clone(),
+        }
     }
 }
 

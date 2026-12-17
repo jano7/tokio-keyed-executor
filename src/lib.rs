@@ -32,6 +32,7 @@
 mod io;
 mod keyed_executor;
 pub mod keyed_executor2;
+pub mod source;
 #[cfg(feature = "stream")]
 mod stream;
 
