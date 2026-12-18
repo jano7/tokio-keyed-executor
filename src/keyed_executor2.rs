@@ -2,7 +2,7 @@ use crate::InputReader;
 use hashbrown::{HashMap, hash_map::EntryRef};
 use std::{
     error::Error,
-    fmt::{Debug, Display},
+    fmt::{self, Display},
     hash::{BuildHasher, Hash},
 };
 use tokio::{
@@ -97,17 +97,8 @@ impl<Err> KeyedExecutor<Err> {
                 let limit = max_in_flight - waiting_for_completion;
                 tokio::select! {
                     biased;
-                    _ = closed.changed() => break false,
-                    task_closed = worker_tasks.join_next() => {
-                        let error = match task_closed {
-                            Some(Ok(Ok(()))) => break false,
-                            Some(Ok(Err(err))) => ExecutorError::Task(err),
-                            Some(Err(err)) => ExecutorError::Worker(err),
-                            None => break false,
-                        };
-                        let _ = closed_sender.send_replace(Err(error));
-                        break false
-                    },
+                    _ = closed.changed(), if *closed.borrow() => break false,
+                    ended = worker_tasks.join_next() => break false,
                     Some(key) = completed_recv.recv() => {
                         waiting_for_completion = waiting_for_completion.saturating_sub(1);
                         if let EntryRef::Occupied(mut entry) = active_workers.entry_ref(&key)

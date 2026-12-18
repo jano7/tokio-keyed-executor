@@ -1,5 +1,8 @@
 //! Batched input and per-key acknowledgements for keyed tasks.
 
+use std::convert::Infallible;
+use tokio::sync::mpsc;
+
 /// Supplies `(Key, Value)` pairs to the keyed executor.
 ///
 /// For each key, the executor processes values in the order it receives them.
@@ -82,5 +85,21 @@ pub trait Source<Key, Value> {
     /// This method need not be cancellation-safe.
     fn flush(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async { Ok(()) }
+    }
+}
+
+impl<Key: Send, Value: Send> Source<Key, Value> for mpsc::Receiver<(Key, Value)> {
+    type Error = Infallible;
+
+    async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> Result<usize, Self::Error> {
+        Ok(self.recv_many(buffer, limit).await)
+    }
+}
+
+impl<Key: Send, Value: Send> Source<Key, Value> for mpsc::UnboundedReceiver<(Key, Value)> {
+    type Error = Infallible;
+
+    async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> Result<usize, Self::Error> {
+        Ok(self.recv_many(buffer, limit).await)
     }
 }
