@@ -12,6 +12,7 @@ use testcontainers_modules::{
     kafka::apache::{KAFKA_PORT, Kafka},
     testcontainers::{ImageExt, runners::AsyncRunner},
 };
+use tokio::signal::{self, unix::SignalKind};
 use tokio::sync::{RwLock, mpsc};
 use tokio_keyed_executor::keyed_executor;
 
@@ -208,4 +209,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
     publish_events(&bootstrap_servers, &events).await?;
 
     tokio::time::timeout(Duration::from_secs(600), process_events(&bootstrap_servers)).await?
+}
+
+async fn shutdown_signal() -> Result<(), String> {
+    let ctrl_c = async { signal::ctrl_c().await.map_err(|_| "failed to install Ctrl+C handler".to_owned()) };
+
+    #[cfg(unix)]
+    let terminate = async {
+        signal::unix::signal(SignalKind::terminate()).map_err(|_| "failed to install termination signal handler".to_owned())?.recv().await;
+        Ok(())
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<Result<(), String>>();
+
+    tokio::select! {
+        result = ctrl_c => result,
+        result = terminate => result,
+    }
 }

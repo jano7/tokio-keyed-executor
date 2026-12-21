@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 use tokio::{
+    runtime::Handle,
     sync::mpsc,
     task::{JoinHandle, JoinSet},
 };
@@ -74,14 +75,16 @@ impl<Err: Error> Display for ExecutorError<Err> {
 #[must_use = "call spawn to start processing the source"]
 pub struct KeyedExecutor<S, H = DefaultHashBuilder> {
     source: S,
-    max_in_flight: Option<usize>,
+    max_in_flight: usize,
+    num_workers: usize,
     hash_builder: H,
 }
 
 impl<S> KeyedExecutor<S> {
     /// Configure an executor without starting any tasks or reading the source.
     pub fn new(source: S) -> Self {
-        Self { source, max_in_flight: None, hash_builder: DefaultHashBuilder::default() }
+        let max_in_flight = Handle::current().metrics().num_workers().max(2);
+        Self { source, max_in_flight, num_workers: max_in_flight, hash_builder: DefaultHashBuilder::default() }
     }
 }
 
@@ -94,13 +97,19 @@ impl<S, H> KeyedExecutor<S, H> {
     /// Panics if the limit is less than two.
     pub fn max_in_flight(mut self, limit: usize) -> Self {
         assert!(limit >= 2, "max_in_flight must be at least 2 (got {limit})");
-        self.max_in_flight = Some(limit);
+        self.max_in_flight = limit;
+        self
+    }
+
+    pub fn num_workers(mut self, limit: usize) -> Self {
+        assert!(limit >= 2, "num_workers must be at least 2 (got {limit})");
+        self.num_workers = limit;
         self
     }
 
     /// Choose the hash builder used to look up workers by key.
     pub fn hasher<B: BuildHasher>(self, hash_builder: B) -> KeyedExecutor<S, B> {
-        KeyedExecutor { source: self.source, max_in_flight: self.max_in_flight, hash_builder }
+        KeyedExecutor { source: self.source, max_in_flight: self.max_in_flight, num_workers: self.num_workers, hash_builder }
     }
 
     /// Start processing the source on the current Tokio runtime.
@@ -118,18 +127,17 @@ impl<S, H> KeyedExecutor<S, H> {
         Task: FnMut(In) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<(), Err>> + Send + 'static,
     {
-        let Self { mut source, max_in_flight, hash_builder } = self;
-        let max_in_flight = max_in_flight.unwrap_or_else(default_max_in_flight);
+        let Self { mut source, max_in_flight, num_workers, hash_builder } = self;
         let cancellation = CancellationToken::new();
         let cancelled = cancellation.clone().cancelled_owned();
         let (completed, mut completed_recv) = mpsc::unbounded_channel();
         let mut worker_tasks = JoinSet::new();
-        let mut available_workers = Vec::with_capacity(max_in_flight);
+        let mut idle_workers = Vec::with_capacity(max_in_flight);
         for _ in 0..max_in_flight {
-            available_workers.push(Worker::spawn(task.clone(), completed.clone(), &mut worker_tasks));
+            idle_workers.push(Worker::spawn(task.clone(), completed.clone(), &mut worker_tasks));
         }
         let mut waiting_for_completion = 0usize;
-        let mut active_workers = HashMap::<Key, Worker<Key, In>, _>::with_capacity_and_hasher(max_in_flight, hash_builder);
+        let mut busy_workers = HashMap::<Key, Worker<Key, In>, _>::with_capacity_and_hasher(max_in_flight, hash_builder);
 
         let handle = tokio::spawn(async move {
             let run = async {
@@ -138,23 +146,26 @@ impl<S, H> KeyedExecutor<S, H> {
                     let limit = max_in_flight - waiting_for_completion;
                     tokio::select! {
                         biased;
+                        // _ = cancelled => {
+
+                        // },
                         Some(result) = worker_tasks.join_next() => {
                             result.map_err(ExecutorError::worker)?.map_err(ExecutorError::Task)?;
                         }
                         Some(key) = completed_recv.recv() => {
                             waiting_for_completion -= 1;
-                            if let EntryRef::Occupied(mut entry) = active_workers.entry_ref(&key)
+                            if let EntryRef::Occupied(mut entry) = busy_workers.entry_ref(&key)
                                 && entry.get_mut().queue_completed()
                             {
-                                available_workers.push(entry.remove());
+                                idle_workers.push(entry.remove());
                             }
                         }
-                        read = source.read(&mut batch, limit), if limit > 0 => {
+                        read = source.read(&mut batch, limit), if limit > 0 && !idle_workers.is_empty() => {
                             if read == 0 {
                                 break;
                             }
                             for (key, input) in batch.drain(..) {
-                                let worker = active_workers.entry_ref(&key).or_insert_with(|| available_workers.pop().unwrap());
+                                let worker = busy_workers.entry_ref(&key).or_insert_with(|| idle_workers.pop().unwrap());
                                 worker.enqueue(key, input);
                             }
                             waiting_for_completion += read;
@@ -164,8 +175,8 @@ impl<S, H> KeyedExecutor<S, H> {
 
                 // Close the queues so workers finish after their last pending item.
                 drop(source);
-                drop(active_workers);
-                drop(available_workers);
+                drop(busy_workers);
+                drop(idle_workers);
                 while let Some(result) = worker_tasks.join_next().await {
                     result.map_err(ExecutorError::worker)?.map_err(ExecutorError::Task)?;
                 }

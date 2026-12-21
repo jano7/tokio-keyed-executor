@@ -1,5 +1,8 @@
 //! Batched input and per-key acknowledgements for keyed tasks.
 
+pub mod jetstream;
+pub mod kafka;
+
 use std::convert::Infallible;
 use tokio::sync::mpsc;
 
