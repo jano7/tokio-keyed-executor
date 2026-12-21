@@ -1,5 +1,6 @@
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone)]
 pub(crate) struct CancelHandle {
     cancel: CancellationToken,
     abort: CancellationToken,
@@ -113,6 +114,74 @@ mod tests {
         assert_eq!(aborted_wake.wakeup_count(), 1);
         assert_poll(combined, Poll::Ready(()));
         assert_poll(aborted, Poll::Ready(()));
+    }
+
+    #[test]
+    fn cancel_on_clone_wakes_only_combined_waits_on_both_handles() {
+        let handle = CancelHandle::new();
+        let clone = handle.clone();
+        let mut combined = pin!(handle.cancelled_or_aborted());
+        let mut aborted = pin!(handle.aborted());
+        let combined_wake = assert_poll(combined.as_mut(), Poll::Pending);
+        let aborted_wake = assert_poll(aborted.as_mut(), Poll::Pending);
+        let mut combined_clone = pin!(clone.cancelled_or_aborted());
+        let mut aborted_clone = pin!(clone.aborted());
+        let combined_wake_clone = assert_poll(combined_clone.as_mut(), Poll::Pending);
+        let aborted_wake_clone = assert_poll(aborted_clone.as_mut(), Poll::Pending);
+
+        clone.cancel();
+        assert_eq!(combined_wake.wakeup_count(), 1);
+        assert_eq!(aborted_wake.wakeup_count(), 0);
+        assert_poll(combined, Poll::Ready(()));
+        assert_poll(aborted, Poll::Pending);
+        assert_eq!(combined_wake_clone.wakeup_count(), 1);
+        assert_eq!(aborted_wake_clone.wakeup_count(), 0);
+        assert_poll(combined_clone, Poll::Ready(()));
+        assert_poll(aborted_clone, Poll::Pending);
+    }
+
+    #[test]
+    fn abort_on_clone_wakes_all_waits_on_both_handles() {
+        let handle = CancelHandle::new();
+        let clone = handle.clone();
+        let mut combined = pin!(handle.cancelled_or_aborted());
+        let mut aborted = pin!(handle.aborted());
+        let combined_wake = assert_poll(combined.as_mut(), Poll::Pending);
+        let aborted_wake = assert_poll(aborted.as_mut(), Poll::Pending);
+        let mut combined_clone = pin!(clone.cancelled_or_aborted());
+        let mut aborted_clone = pin!(clone.aborted());
+        let combined_wake_clone = assert_poll(combined_clone.as_mut(), Poll::Pending);
+        let aborted_wake_clone = assert_poll(aborted_clone.as_mut(), Poll::Pending);
+
+        clone.abort();
+        assert_eq!(combined_wake.wakeup_count(), 1);
+        assert_eq!(aborted_wake.wakeup_count(), 1);
+        assert_poll(combined, Poll::Ready(()));
+        assert_poll(aborted, Poll::Ready(()));
+        assert_eq!(combined_wake_clone.wakeup_count(), 1);
+        assert_eq!(aborted_wake_clone.wakeup_count(), 1);
+        assert_poll(combined_clone, Poll::Ready(()));
+        assert_poll(aborted_clone, Poll::Ready(()));
+    }
+
+    #[test]
+    fn existing_and_new_clones_observe_cancel_then_abort() {
+        let handle = CancelHandle::new();
+        let before_cancel = handle.clone();
+
+        handle.cancel();
+        let after_cancel = handle.clone();
+        for clone in [&before_cancel, &after_cancel] {
+            assert_poll(clone.cancelled_or_aborted(), Poll::Ready(()));
+            assert_poll(clone.aborted(), Poll::Pending);
+        }
+
+        handle.abort();
+        let after_abort = handle.clone();
+        for clone in [&before_cancel, &after_cancel, &after_abort] {
+            assert_poll(clone.cancelled_or_aborted(), Poll::Ready(()));
+            assert_poll(clone.aborted(), Poll::Ready(()));
+        }
     }
 
     #[test]
