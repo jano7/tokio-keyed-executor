@@ -29,6 +29,7 @@
 //! the executor aborts any workers that are still running.
 #![doc = concat!("\n## ", include_str!("../LICENSE"))]
 
+mod cancel_handle;
 mod io;
 mod keyed_executor;
 pub mod keyed_executor2;

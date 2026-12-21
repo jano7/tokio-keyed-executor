@@ -257,9 +257,9 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio::time::timeout;
 
-    #[test]
+    #[tokio::test]
     #[should_panic(expected = "max_in_flight must be at least 2")]
-    fn validates_the_limit_before_spawn() {
+    async fn validates_the_limit_before_spawn() {
         let (_, rx) = mpsc::channel::<(u8, u8)>(1);
         let _ = KeyedExecutor::new(rx).max_in_flight(1);
     }
