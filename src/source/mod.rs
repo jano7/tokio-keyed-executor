@@ -91,7 +91,11 @@ pub trait Source<Key, Value> {
     }
 }
 
-impl<Key: Send, Value: Send> Source<Key, Value> for mpsc::Receiver<(Key, Value)> {
+impl<Key, Value> Source<Key, Value> for mpsc::Receiver<(Key, Value)>
+where
+    Key: Send,
+    Value: Send,
+{
     type Error = Infallible;
 
     async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> Result<usize, Self::Error> {
@@ -99,7 +103,11 @@ impl<Key: Send, Value: Send> Source<Key, Value> for mpsc::Receiver<(Key, Value)>
     }
 }
 
-impl<Key: Send, Value: Send> Source<Key, Value> for mpsc::UnboundedReceiver<(Key, Value)> {
+impl<Key, Value> Source<Key, Value> for mpsc::UnboundedReceiver<(Key, Value)>
+where
+    Key: Send,
+    Value: Send,
+{
     type Error = Infallible;
 
     async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> Result<usize, Self::Error> {
