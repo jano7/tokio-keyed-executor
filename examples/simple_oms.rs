@@ -14,7 +14,6 @@ use testcontainers_modules::{
 };
 use tokio::signal::{self, unix::SignalKind};
 use tokio::sync::{RwLock, mpsc};
-use tokio_keyed_executor::keyed_executor;
 
 type OrderId = u32;
 type Quantity = i32;

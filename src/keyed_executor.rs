@@ -96,15 +96,15 @@ impl<S, H> KeyedExecutor<S, H> {
         let cancel_rx = cancel_handle.clone();
         let mut worker_set = JoinSet::new();
         let (completed_key_tx, mut completed_key_rx) = mpsc::unbounded_channel();
-        let mut idle_workers = Vec::with_capacity(max_in_flight);
-        for _ in 0..max_in_flight {
+        let mut idle_workers = Vec::with_capacity(num_workers);
+        for _ in 0..num_workers {
             idle_workers.push(Worker::spawn(task.clone(), completed_key_tx.clone(), &mut worker_set));
         }
         let mut waiting_for_completion = 0usize;
-        let mut busy_workers = HashMap::<K, Worker<K, V>, _>::with_capacity_and_hasher(max_in_flight, hash_builder);
+        let mut busy_workers = HashMap::<K, Worker<K, V>, _>::with_capacity_and_hasher(num_workers, hash_builder);
 
         let join_handle = tokio::spawn(async move {
-            let mut batch = Vec::with_capacity(max_in_flight);
+            let mut batch = Vec::with_capacity(num_workers);
             let mut result = Ok(());
             loop {
                 let limit = (max_in_flight - waiting_for_completion).min(idle_workers.len());
