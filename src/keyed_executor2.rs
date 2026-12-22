@@ -1,4 +1,4 @@
-use crate::{InputReader, Source, cancel_handle::CancelHandle};
+use crate::{Source, cancel_handle::CancelHandle};
 use hashbrown::{DefaultHashBuilder, HashMap, hash_map::EntryRef};
 use std::{
     error::Error,
@@ -151,36 +151,19 @@ impl<S, H> KeyedExecutor<S, H> {
             drop(source);
             drop(busy_workers);
             drop(idle_workers);
-            let mut aborted = false;
-            if result.is_err() {
-                worker_set.abort_all();
-                aborted = true;
-            }
-            loop {
-                tokio::select! {
+
+            while result.is_ok() {
+                result = tokio::select! {
                     biased;
-                    _ = cancel_rx.aborted(), if !aborted => {
-                        worker_set.abort_all();
-                        aborted = true;
+                    _ = cancel_rx.aborted() => break,
+                    stopped = worker_set.join_next() => match stopped {
+                        Some(Ok(task_result)) => task_result.map_err(ExecutorError::Task),
+                        Some(Err(err)) => Err(ExecutorError::Worker(Box::new(err))),
+                        None => return Ok(()),
                     },
-                    stopped = worker_set.join_next() => {
-                        match stopped {
-                            Some(Ok(Err(err))) if !aborted => {
-                                result = Err(ExecutorError::Task(err));
-                                worker_set.abort_all();
-                                aborted = true;
-                            },
-                            Some(Err(err)) if !aborted => {
-                                result = Err(ExecutorError::Worker(Box::new(err)));
-                                worker_set.abort_all();
-                                aborted = true;
-                            },
-                            None => break,
-                            _ => {},
-                        }
-                    },
-                }
+                };
             }
+            worker_set.shutdown().await;
             result
         });
         ExecutorHandle { join_handle, cancel_handle }
@@ -194,10 +177,22 @@ pub struct ExecutorHandle<S, T> {
 }
 
 impl<S, T> ExecutorHandle<S, T> {
-    /// Wait for the executor and its workers to stop and return the exit reason or error.
-    pub async fn join(self) -> Result<(), ExecutorError<S, T>> {
-        // self.handle.await.map_err(ExecutorError::worker)?
-        todo!()
+    pub async fn join(&mut self) -> Result<(), ExecutorError<S, T>> {
+        self.join_handle.await.map_err(|err| ExecutorError::Worker(Box::new(err)))?
+    }
+
+    pub fn cancel(&self) {
+        self.cancel_handle.cancel();
+    }
+
+    pub fn abort(&self) {
+        self.cancel_handle.abort();
+    }
+}
+
+impl<S, T> Drop for ExecutorHandle<S, T> {
+    fn drop(&mut self) {
+        self.abort();
     }
 }
 
