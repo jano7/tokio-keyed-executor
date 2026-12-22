@@ -15,7 +15,7 @@ use tokio::{
 pub enum ExecutorError<S, T> {
     Source(S),
     Task(T),
-    Worker(Box<dyn Error>),
+    Worker(Box<dyn Error + Send + 'static>),
 }
 
 impl<S, T> Error for ExecutorError<S, T>
@@ -46,25 +46,6 @@ where
     }
 }
 
-/// Configure a background executor that processes each key's tasks in order.
-///
-/// ```
-/// use tokio::sync::mpsc;
-/// use tokio_keyed_executor::keyed_executor2::KeyedExecutor;
-///
-/// # #[tokio::main(flavor = "current_thread")]
-/// # async fn main() {
-/// let (tx, source) = mpsc::channel(8);
-/// let handle = KeyedExecutor::new(source)
-///     .max_in_flight(4)
-///     .hasher(std::hash::RandomState::new())
-///     .spawn(|value: String| async move { value.parse::<u32>().map(|_| ()) });
-///
-/// tx.send(("meter", "42".to_owned())).await.unwrap();
-/// drop(tx);
-/// assert!(handle.join().await.is_ok());
-/// # }
-/// ```
 #[must_use = "call spawn to start processing the source"]
 pub struct KeyedExecutor<S, H = DefaultHashBuilder> {
     source: S,
@@ -82,13 +63,11 @@ impl<S> KeyedExecutor<S> {
 
 impl<S, H> KeyedExecutor<S, H> {
     pub fn max_in_flight(mut self, limit: usize) -> Self {
-        assert!(limit >= 2, "max_in_flight must be at least 2 (got {limit})");
         self.max_in_flight = limit;
         self
     }
 
     pub fn num_workers(mut self, limit: usize) -> Self {
-        assert!(limit >= 2, "num_workers must be at least 2 (got {limit})");
         self.num_workers = limit;
         self
     }
@@ -103,82 +82,115 @@ impl<S, H> KeyedExecutor<S, H> {
         H: BuildHasher + Send + 'static,
         K: Clone + Hash + Eq + Send + 'static,
         V: Send + 'static,
-        E: Send + 'static,
+        T: FnMut(&K, V) -> F + Clone + Send + 'static,
         F: Future<Output = Result<(), E>> + Send + 'static,
-        T: FnMut(V) -> F + Clone + Send + 'static,
+        E: Send + 'static,
     {
-        // let Self { mut source, max_in_flight, num_workers, hash_builder } = self;
-        // let cancellation = CancelHandle::new();
-        // // let cancelled = cancellation.clone().cancelled_owned();
-        // let (completed, mut completed_recv) = mpsc::unbounded_channel();
-        // let mut worker_tasks = JoinSet::new();
-        // let mut idle_workers = Vec::with_capacity(max_in_flight);
-        // for _ in 0..max_in_flight {
-        //     idle_workers.push(Worker::spawn(task.clone(), completed.clone(), &mut worker_tasks));
-        // }
-        // let mut waiting_for_completion = 0usize;
-        // let mut busy_workers = HashMap::<K, Worker<K, V>, _>::with_capacity_and_hasher(max_in_flight, hash_builder);
+        let Self { mut source, max_in_flight, num_workers, hash_builder } = self;
 
-        // let handle = tokio::spawn(async move {
-        //     let run = async {
-        //         let mut batch = Vec::with_capacity(max_in_flight);
-        //         loop {
-        //             let limit = max_in_flight - waiting_for_completion;
-        //             tokio::select! {
-        //                 biased;
-        //                 // _ = cancelled => {
+        assert!(max_in_flight >= 2, "max_in_flight must be at least 2 (got {max_in_flight})");
+        assert!(num_workers >= 2, "num_workers must be at least 2 (got {num_workers})");
+        assert!(num_workers <= max_in_flight, "num_workers must be at most max_in_flight (got {num_workers} which is more than {max_in_flight})");
 
-        //                 // },
-        //                 Some(result) = worker_tasks.join_next() => {
-        //                     result.map_err(ExecutorError::Worker)?.map_err(ExecutorError::Task)?;
-        //                 }
-        //                 Some(key) = completed_recv.recv() => {
-        //                     waiting_for_completion -= 1;
-        //                     if let EntryRef::Occupied(mut entry) = busy_workers.entry_ref(&key)
-        //                         && entry.get_mut().queue_completed()
-        //                     {
-        //                         idle_workers.push(entry.remove());
-        //                     }
-        //                 }
-        //                 read = source.read(&mut batch, limit), if limit > 0 && !idle_workers.is_empty() => {
-        //                     if read == 0 {
-        //                         break;
-        //                     }
-        //                     for (key, input) in batch.drain(..) {
-        //                         let worker = busy_workers.entry_ref(&key).or_insert_with(|| idle_workers.pop().unwrap());
-        //                         worker.enqueue(key, input);
-        //                     }
-        //                     waiting_for_completion += read;
-        //                 }
-        //             }
-        //         }
+        let cancel_handle = CancelHandle::new();
+        let cancel_rx = cancel_handle.clone();
+        let mut worker_set = JoinSet::new();
+        let (completed_key_tx, mut completed_key_rx) = mpsc::unbounded_channel();
+        let mut idle_workers = Vec::with_capacity(max_in_flight);
+        for _ in 0..max_in_flight {
+            idle_workers.push(Worker::spawn(task.clone(), completed_key_tx.clone(), &mut worker_set));
+        }
+        let mut waiting_for_completion = 0usize;
+        let mut busy_workers = HashMap::<K, Worker<K, V>, _>::with_capacity_and_hasher(max_in_flight, hash_builder);
 
-        //         // Close the queues so workers finish after their last pending item.
-        //         drop(source);
-        //         drop(busy_workers);
-        //         drop(idle_workers);
-        //         while let Some(result) = worker_tasks.join_next().await {
-        //             result.map_err(ExecutorError::Worker)?.map_err(ExecutorError::Task)?;
-        //         }
-        //         Ok(())
-        //     };
-        //     let outcome = tokio::select! {
-        //         biased;
-        //         _ = cancelled => Ok(()),
-        //         result = run => result,
-        //     };
-        //     worker_tasks.shutdown().await;
-        //     outcome
-        // });
-        // ExecutorHandle { handle }
-        todo!()
+        let join_handle = tokio::spawn(async move {
+            let mut batch = Vec::with_capacity(max_in_flight);
+            let mut result = Ok(());
+            loop {
+                let limit = (max_in_flight - waiting_for_completion).min(idle_workers.len());
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.cancelled_or_aborted() => break,
+                    Some(stopped) = worker_set.join_next() => {
+                        result = match stopped {
+                            Ok(Err(err)) => Err(ExecutorError::Task(err)),
+                            Err(err) => Err(ExecutorError::Worker(Box::new(err))),
+                            _ => panic!("unreachable"),
+                        };
+                        break;
+                    },
+                    Some(key) = completed_key_rx.recv() => {
+                        waiting_for_completion -= 1;
+                        if let EntryRef::Occupied(mut entry) = busy_workers.entry_ref(&key)
+                            && entry.get_mut().queue_completed()
+                        {
+                            idle_workers.push(entry.remove());
+                        }
+                    }
+                    read_result = source.read_batch(&mut batch, limit), if limit > 0 => {
+                        match read_result {
+                            Ok(read) => {
+                                if read == 0 {
+                                    break;
+                                }
+                                for (key, value) in batch.drain(..) {
+                                    let worker = busy_workers.entry_ref(&key).or_insert_with(|| idle_workers.pop().unwrap());
+                                    worker.enqueue(key, value);
+                                }
+                                waiting_for_completion += read;
+                            },
+                            Err(err) => {
+                                result = Err(ExecutorError::Source(err));
+                                break;
+                            },
+                        }
+                    }
+                }
+            }
+
+            drop(source);
+            drop(busy_workers);
+            drop(idle_workers);
+            let mut aborted = false;
+            if result.is_err() {
+                worker_set.abort_all();
+                aborted = true;
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.aborted(), if !aborted => {
+                        worker_set.abort_all();
+                        aborted = true;
+                    },
+                    stopped = worker_set.join_next() => {
+                        match stopped {
+                            Some(Ok(Err(err))) if !aborted => {
+                                result = Err(ExecutorError::Task(err));
+                                worker_set.abort_all();
+                                aborted = true;
+                            },
+                            Some(Err(err)) if !aborted => {
+                                result = Err(ExecutorError::Worker(Box::new(err)));
+                                worker_set.abort_all();
+                                aborted = true;
+                            },
+                            None => break,
+                            _ => {},
+                        }
+                    },
+                }
+            }
+            result
+        });
+        ExecutorHandle { join_handle, cancel_handle }
     }
 }
 
 /// A single-owner handle to a running executor. Dropping it detaches the executor.
-#[derive(Debug)]
 pub struct ExecutorHandle<S, T> {
-    handle: JoinHandle<Result<(), ExecutorError<S, T>>>,
+    join_handle: JoinHandle<Result<(), ExecutorError<S, T>>>,
+    cancel_handle: CancelHandle,
 }
 
 impl<S, T> ExecutorHandle<S, T> {
@@ -194,29 +206,29 @@ struct Worker<Key, In> {
     queued: usize,
 }
 
-impl<Key, In> Worker<Key, In>
+impl<Key, Value> Worker<Key, Value>
 where
     Key: Send + 'static,
-    In: Send + 'static,
+    Value: Send + 'static,
 {
-    fn spawn<Task, Fut, Err>(mut task: Task, task_completed: mpsc::UnboundedSender<Key>, tasks: &mut JoinSet<Result<(), Err>>) -> Self
+    fn spawn<Task, Fut, Err>(mut f: Task, completed_key_tx: mpsc::UnboundedSender<Key>, worker_set: &mut JoinSet<Result<(), Err>>) -> Self
     where
-        Task: FnMut(In) -> Fut + Send + 'static,
+        Task: FnMut(&Key, Value) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), Err>> + Send + 'static,
         Err: Send + 'static,
     {
-        let (sender, mut receiver) = mpsc::unbounded_channel::<(Key, In)>();
-        tasks.spawn(async move {
+        let (sender, mut receiver) = mpsc::unbounded_channel::<(Key, Value)>();
+        worker_set.spawn(async move {
             while let Some((key, input)) = receiver.recv().await {
-                task(input).await?;
-                let _ = task_completed.send(key);
+                f(&key, input).await?;
+                let _ = completed_key_tx.send(key);
             }
             Ok(())
         });
         Self { sender, queued: 0 }
     }
 
-    fn enqueue(&mut self, key: Key, value: In) {
+    fn enqueue(&mut self, key: Key, value: Value) {
         self.queued = self.queued.saturating_add(1);
         let _ = self.sender.send((key, value));
     }

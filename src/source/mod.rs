@@ -39,7 +39,7 @@ use tokio::sync::mpsc;
 pub trait Source<Key, Value> {
     /// The error returned by [`Self::read_batch`] or [`Self::flush`].
     /// Use [`std::convert::Infallible`] if both operations always succeed.
-    type Error;
+    type Error: Send + 'static;
 
     /// Append up to `limit` items to `buffer` in the order they appear in the
     /// source. Preserve existing items and return the number appended.
