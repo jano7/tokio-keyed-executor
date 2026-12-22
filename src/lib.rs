@@ -30,14 +30,11 @@
 #![doc = concat!("\n## ", include_str!("../LICENSE"))]
 
 mod cancel_handle;
-mod io;
 mod keyed_executor;
-pub mod keyed_executor2;
 mod source;
 #[cfg(feature = "stream")]
 mod stream;
 
-pub use io::*;
 pub use keyed_executor::*;
 pub use source::*;
 #[cfg(feature = "stream")]

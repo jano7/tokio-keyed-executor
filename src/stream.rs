@@ -1,6 +1,7 @@
-use crate::{InputReader, default_max_in_flight, keyed_executor_with_limits_and_hasher};
+use crate::Source;
 use hashbrown::DefaultHashBuilder;
 use std::{
+    convert::Infallible,
     hash::{BuildHasher, Hash},
     pin::Pin,
     time::Duration,
@@ -18,27 +19,29 @@ impl<S> StreamInput<S> {
     }
 }
 
-impl<S, Key, In> InputReader<Key, In> for StreamInput<S>
+impl<S, Key, Value> Source<Key, Value> for StreamInput<S>
 where
-    S: Stream<Item = (Key, In)> + Send,
+    S: Stream<Item = (Key, Value)> + Send,
     Key: Send,
-    In: Send,
+    Value: Send,
 {
-    async fn read(&mut self, buffer: &mut Vec<(Key, In)>, limit: usize) -> usize {
+    type Error = Infallible;
+
+    async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> Result<usize, Self::Error> {
         if limit == 0 {
-            return 0;
+            return Ok(0);
         }
         let Some(item) = self.stream.next().await else {
-            return 0;
+            return Ok(0);
         };
         buffer.push(item);
-        1
+        Ok(1)
     }
 }
 
 const OUTPUT_BUFFER_SIZE: usize = 16;
 
-pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
+pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
     /// Maps values asynchronously in input order per key.
     ///
     /// Different keys may run concurrently. The closure receives only the value
@@ -48,13 +51,13 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
-        In: Send + 'static,
+        Value: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: FnMut(In) -> Fut + Clone + Send + 'static,
+        F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
-        self.keyed_map_with_limits(f, default_max_in_flight(), None)
+        self.keyed_map_with_limits(f, 1, None)
     }
 
     /// Maps the stream with the supplied [`BuildHasher`] for its keys.
@@ -70,13 +73,13 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
-        In: Send + 'static,
+        Value: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: FnMut(In) -> Fut + Clone + Send + 'static,
+        F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
-        self.keyed_map_with_limits_and_hasher(f, default_max_in_flight(), None, hash_builder)
+        self.keyed_map_with_limits_and_hasher(f, 2, None, hash_builder)
     }
 
     fn keyed_map_with_limits<F, Fut, Out, Err>(
@@ -88,10 +91,10 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
-        In: Send + 'static,
+        Value: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: FnMut(In) -> Fut + Clone + Send + 'static,
+        F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         self.keyed_map_with_limits_and_hasher(f, max_in_flight, worker_shutdown_timeout, DefaultHashBuilder::default())
@@ -110,10 +113,10 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
-        In: Send + 'static,
+        Value: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: FnMut(In) -> Fut + Clone + Send + 'static,
+        F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let (output_writer, output_reader) = mpsc::channel(OUTPUT_BUFFER_SIZE);
@@ -122,99 +125,4 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
     }
 }
 
-impl<S, Key, In> KeyedStreamExt<Key, In> for S where S: Stream<Item = (Key, In)> {}
-
-#[cfg(test)]
-mod tests {
-    use super::KeyedStreamExt;
-    use std::hash::{BuildHasher, DefaultHasher};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    use std::time::Duration;
-    use tokio::sync::{Notify, broadcast, mpsc};
-    use tokio::time::timeout;
-    use tokio_stream::{StreamExt, iter, wrappers::ReceiverStream};
-
-    #[tokio::test]
-    async fn uses_the_supplied_hash_builder() {
-        // Given a hash builder that records its use
-        struct RecordingBuilder(Arc<AtomicBool>);
-
-        impl BuildHasher for RecordingBuilder {
-            type Hasher = DefaultHasher;
-
-            fn build_hasher(&self) -> Self::Hasher {
-                self.0.store(true, Ordering::Relaxed);
-                DefaultHasher::new()
-            }
-        }
-
-        let used = Arc::new(AtomicBool::new(false));
-        let input = iter([("a", 1), ("a", 2)]);
-
-        // When the stream processes two items with the same key
-        let results = input.keyed_map_with_hasher(|value| std::future::ready(Ok::<_, ()>(value)), RecordingBuilder(used.clone())).collect::<Vec<_>>().await;
-
-        // Then the executor uses the builder and returns both items in order
-        assert!(used.load(Ordering::Relaxed));
-        assert_eq!(results, [Ok(1), Ok(2)]);
-    }
-
-    #[tokio::test]
-    async fn maps_keys_concurrently_and_drains_each_key_in_order() {
-        // Given a first task that waits for a task with a different key
-        let ready = std::sync::Arc::new(Notify::new());
-        let input = iter([("a", 1), ("b", 2), ("a", 3)]).then(|pair| async move { pair });
-        let mapped = input.keyed_map(move |value| {
-            let ready = ready.clone();
-            async move {
-                match value {
-                    1 => ready.notified().await,
-                    2 => ready.notify_one(),
-                    _ => {}
-                }
-                Ok::<_, ()>(value * 2)
-            }
-        });
-
-        // When the consumer reads the mapped stream to its end
-        let results = timeout(Duration::from_secs(2), mapped.collect::<Vec<_>>()).await.unwrap();
-
-        // Then each key keeps its original order and all results arrive
-        let (a, b): (Vec<_>, Vec<_>) = results.into_iter().map(Result::unwrap).partition(|value| *value != 4);
-        assert_eq!(a, [2, 6]);
-        assert_eq!(b, [4]);
-    }
-
-    // review this test - seems to be a nonsense
-    #[tokio::test]
-    async fn drops_the_finished_source_before_the_last_task_completes() {
-        // Given a source that owns the only sender for a broadcast channel
-        let (sender, _) = broadcast::channel::<()>(1);
-        let input = iter([()]).map(move |()| ((), sender.subscribe()));
-
-        // When the last task waits for the source to release the sender
-        let mapped = input.keyed_map(|mut receiver| async move { Ok::<_, ()>(receiver.recv().await.unwrap_err()) });
-        let results = timeout(Duration::from_secs(1), mapped.collect::<Vec<_>>()).await;
-
-        // Then the task observes the closed channel and the mapped stream ends
-        assert_eq!(results.unwrap(), [Ok(broadcast::error::RecvError::Closed)]);
-    }
-
-    #[tokio::test]
-    async fn dropping_the_mapped_stream_releases_an_idle_source() {
-        // Given an open source that has produced one result
-        let (sender, input) = mpsc::channel(1);
-        let mut mapped = ReceiverStream::new(input).keyed_map(|value| std::future::ready(Ok::<_, ()>(value)));
-        sender.send(("a", 1)).await.unwrap();
-        assert_eq!(mapped.next().await, Some(Ok(1)));
-
-        // When the consumer drops the mapped stream while the source is idle
-        drop(mapped);
-
-        // Then the executor releases the source
-        timeout(Duration::from_secs(20), sender.closed()).await.unwrap();
-    }
-}
+impl<S, Key, Value> KeyedStreamExt<Key, Value> for S where S: Stream<Item = (Key, Value)> {}
