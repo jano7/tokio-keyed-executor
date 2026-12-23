@@ -1,7 +1,12 @@
 //! Batched input and per-key acknowledgements for keyed tasks.
 
+#[cfg(feature = "jetstream")]
 pub mod jetstream;
+#[cfg(feature = "kafka")]
 pub mod kafka;
+
+#[cfg(feature = "kafka")]
+pub use kafka::KafkaSource;
 
 use std::convert::Infallible;
 use tokio::sync::mpsc;

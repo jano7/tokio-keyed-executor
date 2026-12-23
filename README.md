@@ -33,6 +33,12 @@ async fn main() {
 
 Both bounded and unbounded Tokio `mpsc` receivers implement `Source`. You can implement `Source` for other inputs.
 
+## Process Kafka records
+
+Enable the `kafka` feature (Rust 1.95 or later) and pass a subscribed or manually assigned `confluent_kafka` consumer to `KeyedExecutor::new(KafkaSource::new(consumer))`. Configure a consumer group and set `enable.auto.commit=false`. The executor uses each record's key and value. A null key or value stops processing with a source error.
+
+By default, `KafkaSource` commits offsets every five seconds while reading. A commit never advances past an unfinished record in the same partition. Call `handle.cancel()` and await `handle.join()` to drain tasks, commit remaining progress and close the consumer. If a partition with uncommitted work is revoked, the source stops with an error. Kafka can redeliver uncommitted records.
+
 ## Map a stream
 
 With the `stream` feature enabled, import `tokio_keyed_executor::KeyedStreamExt` and call `stream.keyed_map(task)` on a stream of `(key, value)` pairs. The task receives `(&key, value)` and returns a future that resolves to `Result<Out, Err>`. The mapped stream yields `Result<Out, ExecutorError<Infallible, Err>>` in order for each key. Results for different keys can interleave.
@@ -52,17 +58,6 @@ Use `KeyedExecutor::new(input).max_in_flight(8).num_workers(4)` or `stream.keyed
 
 To drain work, end the input and await `handle.join()` or read the mapped stream to the end. For channel input, drop all senders. Calling `handle.cancel()` stops new reads and lets queued and running tasks finish. Calling `handle.abort()`, dropping the handle, or dropping the mapped stream requests an abort of outstanding work.
 
-## Installation
-
-Use Rust 1.88 or later. Streaming requires the `stream` feature and `tokio-stream` dependency. If you do not need streaming, you can drop both.
-
-```toml
-[dependencies]
-tokio-keyed-executor = { version = "0.1.0", features = ["stream"] }
-tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
-tokio-stream = "0.1"
-```
-
 ## Run the `simple_oms` example
 
 `simple_oms` publishes order events to Kafka and uses the keyed executor to process each order's events in sequence. The example uses Testcontainers to start a Kafka broker, so it requires a running Docker-compatible daemon accessible to your user. This requirement applies only to running the example.
@@ -70,8 +65,10 @@ tokio-stream = "0.1"
 From the repository root, run:
 
 ```sh
-cargo run --example simple_oms
+cargo run --features kafka --example simple_oms
 ```
+
+Press Ctrl+C to drain the executor and commit the processed offsets.
 
 If startup fails with `SocketNotFoundError("/var/run/docker.sock")`, check that the daemon is running. If it uses a different socket, set `DOCKER_HOST` to that socket's `unix://` URI before running the example.
 

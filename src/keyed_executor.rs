@@ -111,15 +111,17 @@ impl<S, H> KeyedExecutor<S, H> {
                 tokio::select! {
                     biased;
                     _ = cancel_rx.cancelled_or_aborted() => break,
-                    Some(stopped) = worker_set.join_next() => {
+                    stopped = worker_set.join_next() => {
                         result = match stopped {
-                            Ok(Err(err)) => Err(ExecutorError::Task(err)),
-                            Err(err) => Err(ExecutorError::Worker(Box::new(err))),
-                            _ => panic!("unreachable"),
+                            Some(Ok(Err(err))) => Err(ExecutorError::Task(err)),
+                            Some(Err(err)) => Err(ExecutorError::Worker(Box::new(err))),
+                            Some(Ok(Ok(()))) => unreachable!("worker exited successfully before its sender was dropped"),
+                            None => unreachable!("worker set is empty while the executor is running"),
                         };
                         break;
                     },
                     Some(key) = completed_key_rx.recv() => {
+                        source.on_processed(&key);
                         waiting_for_completion -= 1;
                         if let EntryRef::Occupied(mut entry) = busy_workers.entry_ref(&key)
                             && entry.get_mut().queue_completed()
@@ -148,7 +150,33 @@ impl<S, H> KeyedExecutor<S, H> {
                 }
             }
 
-            drop(source);
+            if result.is_ok() {
+                while waiting_for_completion > 0 {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.aborted() => break,
+                        stopped = worker_set.join_next() => {
+                            result = match stopped {
+                                Some(Ok(Err(err))) => Err(ExecutorError::Task(err)),
+                                Some(Err(err)) => Err(ExecutorError::Worker(Box::new(err))),
+                                Some(Ok(Ok(()))) => unreachable!("worker exited successfully before its sender was dropped"),
+                                None => unreachable!("worker set is empty while the executor is running"),
+                            };
+                            break;
+                        },
+                        key = completed_key_rx.recv() => {
+                            match key {
+                                Some(key) => {
+                                    source.on_processed(&key);
+                                    waiting_for_completion -= 1;
+                                },
+                                None => break,
+                            }
+                        },
+                    };
+                }
+            }
+
             drop(busy_workers);
             drop(idle_workers);
 
@@ -159,12 +187,16 @@ impl<S, H> KeyedExecutor<S, H> {
                     stopped = worker_set.join_next() => match stopped {
                         Some(Ok(task_result)) => task_result.map_err(ExecutorError::Task),
                         Some(Err(err)) => Err(ExecutorError::Worker(Box::new(err))),
-                        None => return Ok(()),
+                        None => break,
                     },
                 };
             }
-            worker_set.shutdown().await;
-            result
+            if result.is_ok() {
+                source.flush().await.map_err(ExecutorError::Source)
+            } else {
+                worker_set.shutdown().await;
+                result
+            }
         });
         ExecutorHandle { join_handle: Some(join_handle), cancel_handle }
     }

@@ -7,13 +7,13 @@ use confluent_kafka::{
     producer::{KafkaProducer, Producer, ProducerConfig, ProducerRecord},
 };
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, collections::HashMap, error::Error, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::HashMap, error::Error, sync::Arc};
 use testcontainers_modules::{
     kafka::apache::{KAFKA_PORT, Kafka},
     testcontainers::{ImageExt, runners::AsyncRunner},
 };
-use tokio::signal::{self, unix::SignalKind};
-use tokio::sync::{RwLock, mpsc};
+use tokio::{signal, sync::RwLock};
+use tokio_keyed_executor::{KafkaSource, KeyedExecutor};
 
 type OrderId = u32;
 type Quantity = i32;
@@ -160,37 +160,27 @@ async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
 
     let order_store = Arc::new(OrderStore::default());
 
-    let (sender, input) = mpsc::unbounded_channel();
-    let (output, mut completed) = mpsc::unbounded_channel();
-    keyed_executor(
-        move |event: OrderEvent| {
-            println!("{event:?}");
-            let order_store = order_store.clone();
-            async move {
-                let order = order_store.load(&event.order_id()).await?;
-                let order = apply_event(order, event)?;
-                println!("{order:?}");
-                order_store.save(order).await
-            }
-        },
-        input,
-        output,
-    );
+    let mut handle = KeyedExecutor::new(KafkaSource::new(consumer)).spawn(move |_, event: OrderEvent| {
+        println!("{event:?}");
+        let order_store = order_store.clone();
+        async move {
+            let order = order_store.load(&event.order_id()).await?;
+            let order = apply_event(order, event)?;
+            println!("{order:?}");
+            order_store.save(order).await
+        }
+    });
 
-    loop {
-        let events = consumer.poll(Duration::from_millis(500)).await?;
-        for event in &events {
-            let event = event.value().ok_or("order event record has no value")?.clone();
-            sender.send((event.order_id(), event))?;
+    let result = tokio::select! {
+        result = handle.join() => result,
+        signal = shutdown_signal() => {
+            signal?;
+            println!("shutdown requested");
+            handle.cancel();
+            handle.join().await
         }
-        for _ in 0..events.count() {
-            completed.recv().await.ok_or("executor stopped before completing the batch")??;
-        }
-        consumer.commit_async().await?;
-    }
-    // drop(sender);
-    // consumer.close().await?;
-    // Ok(())
+    };
+    result.ok_or("executor closed")?.map_err(|err| format!("executor failed: {err:?}").into())
 }
 
 #[tokio::main]
@@ -207,15 +197,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
     ];
     publish_events(&bootstrap_servers, &events).await?;
 
-    tokio::time::timeout(Duration::from_secs(600), process_events(&bootstrap_servers)).await?
+    let result = process_events(&bootstrap_servers).await;
+    match result {
+        Ok(_) => println!("shutdown completed successfully"),
+        Result::Err(ref err) => println!("shutdown ended with error: {err}"),
+    }
+
+    result
 }
 
-async fn shutdown_signal() -> Result<(), String> {
-    let ctrl_c = async { signal::ctrl_c().await.map_err(|_| "failed to install Ctrl+C handler".to_owned()) };
+async fn shutdown_signal() -> Result<(), Box<dyn Error>> {
+    let ctrl_c = async { signal::ctrl_c().await.map_err(|_| "failed to install Ctrl+C handler".into()) };
 
     #[cfg(unix)]
     let terminate = async {
-        signal::unix::signal(SignalKind::terminate()).map_err(|_| "failed to install termination signal handler".to_owned())?.recv().await;
+        signal::unix::signal(signal::unix::SignalKind::terminate()).map_err(|_| "failed to install termination signal handler")?.recv().await;
         Ok(())
     };
 
