@@ -1,0 +1,124 @@
+//! Batched input and per-key acknowledgements for keyed tasks.
+
+#[cfg(feature = "jetstream")]
+pub mod jetstream;
+#[cfg(feature = "kafka")]
+pub mod kafka;
+
+#[cfg(feature = "kafka")]
+pub use kafka::KafkaSource;
+
+use std::convert::Infallible;
+use tokio::sync::mpsc;
+
+/// Supplies `(Key, Value)` pairs to the keyed executor.
+///
+/// For each key, the executor processes values in the order it receives them.
+/// Tasks for different keys can finish in any order. Use [`Self::on_processed`]
+/// to record successes and [`Self::flush`] to persist pending acknowledgements.
+///
+/// # Examples
+///
+/// A channel source can delegate reads to [`recv_many`](tokio::sync::mpsc::Receiver::recv_many)
+/// and use the default acknowledgement methods.
+///
+/// ```
+/// use std::convert::Infallible;
+/// use tokio::sync::mpsc;
+/// use tokio_keyed_executor::Source;
+///
+/// struct Events(mpsc::Receiver<(u64, String)>);
+///
+/// impl Source<u64, String> for Events {
+///     type Error = Infallible;
+///
+///     async fn read_batch(
+///         &mut self,
+///         buffer: &mut Vec<(u64, String)>,
+///         limit: usize,
+///     ) -> Result<usize, Self::Error> {
+///         Ok(self.0.recv_many(buffer, limit).await)
+///     }
+/// }
+/// ```
+pub trait Source<Key, Value> {
+    /// The error returned by [`Self::read_batch`] or [`Self::flush`].
+    /// Use [`std::convert::Infallible`] if both operations always succeed.
+    type Error: Send + 'static;
+
+    /// Append up to `limit` items to `buffer` in the order they appear in the
+    /// source. Preserve existing items and return the number appended.
+    ///
+    /// If `limit` is zero, return `Ok(0)` immediately without consuming input.
+    /// Otherwise, wait for at least one item, an error, or the end of input.
+    /// With a positive limit, `Ok(0)` signals the end of input.
+    ///
+    /// # Errors
+    ///
+    /// Return `Err` on a terminal read failure and leave `buffer` unchanged.
+    /// The executor aborts without calling [`Self::flush`].
+    ///
+    /// # Cancellation safety
+    ///
+    /// If the future is dropped before it completes, leave `buffer` unchanged.
+    /// The next read must resume without losing or duplicating items.
+    fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> impl Future<Output = Result<usize, Self::Error>> + Send;
+
+    /// Record successful processing of the oldest outstanding item for this key.
+    ///
+    /// During normal operation and graceful shutdown, the executor reports each
+    /// success once. An abort, task error, worker panic, or source read error
+    /// causes the executor to discard pending notifications and skip [`Self::flush`].
+    ///
+    /// For each key, notifications arrive in the order the items were read. For example,
+    /// if the keys are `A, B, A`, the notification for `B` can arrive first,
+    /// but the first notification for `A` always refers to the first `A`.
+    ///
+    /// The default implementation does nothing.
+    fn on_processed(&mut self, _key: &Key) {}
+
+    /// Persist pending acknowledgements recorded by [`Self::on_processed`].
+    ///
+    /// Called exactly once during graceful shutdown, after all outstanding
+    /// tasks have completed and their successes have been reported through
+    /// [`Self::on_processed`]. The executor awaits this method before dropping
+    /// the source. If [`Self::read_batch`] returns `Err`, the executor aborts
+    /// without calling this method.
+    ///
+    /// The default implementation does nothing and succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Return `Err` if the source cannot persist the pending acknowledgements.
+    ///
+    /// # Cancellation safety
+    ///
+    /// This method need not be cancellation-safe.
+    fn flush(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async { Ok(()) }
+    }
+}
+
+impl<Key, Value> Source<Key, Value> for mpsc::Receiver<(Key, Value)>
+where
+    Key: Send,
+    Value: Send,
+{
+    type Error = Infallible;
+
+    async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> Result<usize, Self::Error> {
+        Ok(self.recv_many(buffer, limit).await)
+    }
+}
+
+impl<Key, Value> Source<Key, Value> for mpsc::UnboundedReceiver<(Key, Value)>
+where
+    Key: Send,
+    Value: Send,
+{
+    type Error = Infallible;
+
+    async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> Result<usize, Self::Error> {
+        Ok(self.recv_many(buffer, limit).await)
+    }
+}

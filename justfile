@@ -4,12 +4,12 @@ default:
 build:
     cargo fmt --all
     export RUST_BACKTRACE=full && cargo test -- --nocapture
-    export RUST_BACKTRACE=full && cargo test --features stream -- --nocapture
+    export RUST_BACKTRACE=full && cargo test --all-features -- --nocapture
     cargo clippy --all-targets --all-features -- -D warnings
     cargo build
 
 run-example:
-    cargo run --example simple_oms
+    cargo run --features kafka --example simple_oms
 
 doc:
     cargo doc --no-deps --all-features

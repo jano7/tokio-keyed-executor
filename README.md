@@ -8,65 +8,55 @@ The inspiration comes from my earlier Java implementation of a [Key Sequential E
 
 ## Process channel input
 
-Call `keyed_executor(task, input, output)` to start the executor in the background. Return `Err` if a task fails. The worker sends the error once. The executor skips all later items for that key, including queued items, and continues processing other keys. A panic can stop the worker and leave the executor waiting for it.
+Call `KeyedExecutor::new(input).spawn(task)` on a Tokio runtime. Each worker calls its own clone of the task with a reference to the key and the owned value. Keep the returned handle alive while the executor runs.
 
 ```rust
 use tokio::sync::mpsc;
-use tokio_keyed_executor::keyed_executor;
+use tokio_keyed_executor::{ExecutorError, KeyedExecutor};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let (sender, input) = mpsc::channel(2);
-    let (output, mut results) = mpsc::channel(2);
-    keyed_executor(
-        |text: &'static str| async move { text.parse::<u32>() },
-        input,
-        output,
-    );
+    let mut handle = KeyedExecutor::new(input).spawn(|&meter, text: &'static str| async move {
+        let reading = text.parse::<u32>()?;
+        println!("{meter} recorded {reading}");
+        Ok::<_, std::num::ParseIntError>(())
+    });
 
     sender.send(("meter", "42")).await.unwrap();
     sender.send(("meter", "invalid")).await.unwrap();
     drop(sender);
 
-    assert_eq!(results.recv().await, Some(Ok(42)));
-    assert!(results.recv().await.unwrap().is_err());
+    assert!(matches!(handle.join().await, Some(Err(ExecutorError::Task(_)))));
 }
 ```
 
-Both bounded and unbounded Tokio `mpsc` channels work for input and output. Use `Drain` as the output to discard results. You can also use a Tokio `broadcast` sender for output. When you replace its last receiver, subscribe the new receiver first. A gap with no receivers can stop a worker and leave the executor waiting.
+Both bounded and unbounded Tokio `mpsc` receivers implement `Source`. You can implement `Source` for other inputs.
 
-For custom I/O, implement `InputReader` or `OutputWriter`. A reader appends up to the requested limit in input order and returns the number of items it appended. For a positive limit, zero means the input has ended. If a read is cancelled, it must preserve the buffer and the input position. A writer returns `true` after a successful write. Its `closed()` future signals when the executor must stop reading.
+## Process Kafka records
+
+Enable the `kafka` feature (Rust 1.95 or later) and pass a subscribed or manually assigned `confluent_kafka` consumer to `KeyedExecutor::new(KafkaSource::new(consumer))`. Configure a consumer group and set `enable.auto.commit=false`. The executor uses each record's key and value. A null key or value stops processing with a source error.
+
+By default, `KafkaSource` commits offsets every five seconds while reading. A commit never advances past an unfinished record in the same partition. Call `handle.cancel()` and await `handle.join()` to drain tasks, commit remaining progress and close the consumer. If a partition with uncommitted work is revoked, the source stops with an error. Kafka can redeliver uncommitted records.
+
+## Map a stream
+
+With the `stream` feature enabled, import `tokio_keyed_executor::KeyedStreamExt` and call `stream.keyed_map(task)` on a stream of `(key, value)` pairs. The task receives `(&key, value)` and returns a future that resolves to `Result<Out, Err>`. The mapped stream yields `Result<Out, ExecutorError<Infallible, Err>>` in order for each key. Results for different keys can interleave.
+
+A task error or worker panic stops processing for all keys. The mapped stream drains buffered successes, yields one `ExecutorError::Task` or `ExecutorError::Worker`, and ends.
 
 ## Key hashing
 
-The executor and stream APIs use hashbrown's default hasher (currently foldhash) to look up workers by key. For the same randomized hashing as the standard library's `HashMap`, pass `std::hash::RandomState::new()` as the final argument.
-
-- For streams, call `stream.keyed_map_with_hasher(task, std::hash::RandomState::new())`.
-- For channels, call `keyed_executor_with_hasher(task, input, output, std::hash::RandomState::new())`.
-
-Both APIs accept any `BuildHasher + Send + 'static`. When setting limits, use the corresponding `_with_limits_and_hasher` variant and pass the hash builder after the worker shutdown timeout.
+Both APIs use hashbrown's default hasher. To use the standard library's randomized hashing, pass `std::hash::RandomState::new()` to the executor's `.hasher(...)` method or call `stream.keyed_map_with_hasher(task, std::hash::RandomState::new())`.
 
 ## Capacity and shutdown
 
-Use `keyed_map_with_limits(task, max_in_flight, worker_shutdown_timeout)` for a stream. For channels, pass the same two limits after the output argument to `keyed_executor_with_limits`.
+Use `KeyedExecutor::new(input).max_in_flight(8).num_workers(4)` or `stream.keyed_map_with_limits(task, 8, 4)` to allow up to eight unfinished items and four workers. For a custom hasher, pass it last to `keyed_map_with_limits_and_hasher`.
 
-- `max_in_flight` limits unfinished items across all keys. Each item uses a slot from the time the executor reads it until the worker writes its result. Items waiting for an earlier task with the same key also use slots. When all slots are in use, the executor pauses input. Use bounded channels to limit the items buffered outside the executor.
-- The minimum value is 2. The default is the number of Tokio runtime worker threads, with a minimum of 2.
+- `max_in_flight` counts queued and running items across all keys, including tasks waiting to send a result to the mapped stream's bounded output buffer.
+- `num_workers` limits how many keys can run concurrently. Both settings default to the Tokio runtime's worker count, with a minimum of two. The worker count must be at most `max_in_flight`.
 
-To finish all work, end the input and keep reading results until the output ends. For `mpsc` input, drop all input senders. To stop reading input early, drop the mapped stream or close the output receiver. Work already in progress can continue.
-
-`worker_shutdown_timeout` sets how long the executor waits for workers to stop before it aborts them. The default is `None`. If input ends and output stays open, the executor waits for all results before it starts this timeout.
-
-## Installation
-
-Use Rust 1.88 or later. Streaming requires the `stream` feature and `tokio-stream` dependency. If you do not need streaming, you can drop both.
-
-```toml
-[dependencies]
-tokio-keyed-executor = { version = "0.1.0", features = ["stream"] }
-tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
-tokio-stream = "0.1"
-```
+To drain work, end the input and await `handle.join()` or read the mapped stream to the end. For channel input, drop all senders. Calling `handle.cancel()` stops new reads and lets queued and running tasks finish. Calling `handle.abort()`, dropping the handle, or dropping the mapped stream requests an abort of outstanding work.
 
 ## Run the `simple_oms` example
 
@@ -75,8 +65,10 @@ tokio-stream = "0.1"
 From the repository root, run:
 
 ```sh
-cargo run --example simple_oms
+cargo run --features kafka --example simple_oms
 ```
+
+Press Ctrl+C to drain the executor and commit the processed offsets.
 
 If startup fails with `SocketNotFoundError("/var/run/docker.sock")`, check that the daemon is running. If it uses a different socket, set `DOCKER_HOST` to that socket's `unix://` URI before running the example.
 

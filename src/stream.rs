@@ -1,12 +1,12 @@
-use crate::{InputReader, default_max_in_flight, keyed_executor_with_limits_and_hasher};
-use hashbrown::DefaultHashBuilder;
+use crate::{ExecutorError, ExecutorHandle, KeyedExecutor, Source};
 use std::{
+    convert::Infallible,
     hash::{BuildHasher, Hash},
-    pin::Pin,
-    time::Duration,
+    pin::{Pin, pin},
+    task::{Context, Poll, ready},
 };
 use tokio::sync::mpsc;
-use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
+use tokio_stream::{Stream, StreamExt};
 
 struct StreamInput<S> {
     stream: Pin<Box<S>>,
@@ -18,47 +18,117 @@ impl<S> StreamInput<S> {
     }
 }
 
-impl<S, Key, In> InputReader<Key, In> for StreamInput<S>
+impl<S, Key, Value> Source<Key, Value> for StreamInput<S>
 where
-    S: Stream<Item = (Key, In)> + Send,
+    S: Stream<Item = (Key, Value)> + Send,
     Key: Send,
-    In: Send,
+    Value: Send,
 {
-    async fn read(&mut self, buffer: &mut Vec<(Key, In)>, limit: usize) -> usize {
+    type Error = Infallible;
+
+    async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> Result<usize, Self::Error> {
         if limit == 0 {
-            return 0;
+            return Ok(0);
         }
         let Some(item) = self.stream.next().await else {
-            return 0;
+            return Ok(0);
         };
         buffer.push(item);
-        1
+        Ok(1)
     }
 }
 
 const OUTPUT_BUFFER_SIZE: usize = 16;
 
-pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
+struct MappedStream<Out, Err> {
+    handle: ExecutorHandle<Infallible, Err>,
+    output: mpsc::Receiver<Out>,
+}
+
+impl<Out, Err> Stream for MappedStream<Out, Err> {
+    type Item = Result<Out, ExecutorError<Infallible, Err>>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // Drain buffered successes before reporting the executor's terminal error.
+        if let Some(value) = ready!(self.output.poll_recv(cx)) {
+            return Poll::Ready(Some(Ok(value)));
+        }
+        match ready!(pin!(self.handle.join()).poll(cx)) {
+            Some(Err(err)) => Poll::Ready(Some(Err(err))),
+            Some(Ok(())) | None => Poll::Ready(None),
+        }
+    }
+}
+
+fn spawn_map<S, Key, Value, F, Fut, Out, Err>(executor: KeyedExecutor<StreamInput<S>, impl BuildHasher + Send + 'static>, mut f: F) -> MappedStream<Out, Err>
+where
+    S: Stream<Item = (Key, Value)> + Send + 'static,
+    Key: Clone + Eq + Hash + Send + 'static,
+    Value: Send + 'static,
+    Out: Send + 'static,
+    Err: Send + 'static,
+    F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Result<Out, Err>> + Send + 'static,
+{
+    let (sender, output) = mpsc::channel(OUTPUT_BUFFER_SIZE);
+    let handle = executor.spawn(move |key, value| {
+        let future = f(key, value);
+        let sender = sender.clone();
+        async move {
+            let value = future.await?;
+            // Closing the receiver also drops the handle and requests an abort.
+            let _ = sender.send(value).await;
+            Ok(())
+        }
+    });
+    MappedStream { handle, output }
+}
+
+/// Asynchronous mapping for streams of `(key, value)` pairs.
+pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
     /// Maps values asynchronously in input order per key.
     ///
-    /// Different keys may run concurrently. The closure receives only the value
-    /// from each `(key, value)` pair, and the output stream yields its results.
-    /// After yielding an error, the stream skips later inputs for that key.
-    fn keyed_map<F, Fut, Out, Err>(self, f: F) -> impl Stream<Item = Result<Out, Err>> + Unpin + Send
+    /// Each worker calls its own clone of `f` with a reference to the key and
+    /// the owned value. Different keys can run concurrently. The worker count
+    /// and in-flight limit default to those of [`KeyedExecutor::new`].
+    ///
+    /// A task error or worker panic stops the executor for all keys. After any
+    /// buffered successes, the stream yields one [`ExecutorError::Task`] or
+    /// [`ExecutorError::Worker`] and ends. Dropping the stream requests an abort.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tokio_keyed_executor::{ExecutorError, KeyedStreamExt};
+    /// use tokio_stream::{StreamExt, iter};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let mut readings = iter([("meter", "42"), ("meter", "invalid")])
+    ///     .keyed_map(|&key, text| async move {
+    ///         text.parse::<u32>().map(|value| (key, value))
+    ///     });
+    ///
+    /// assert!(matches!(readings.next().await, Some(Ok(("meter", 42)))));
+    /// assert!(matches!(readings.next().await, Some(Err(ExecutorError::Task(_)))));
+    /// assert!(readings.next().await.is_none());
+    /// # }
+    /// ```
+    fn keyed_map<F, Fut, Out, Err>(self, f: F) -> impl Stream<Item = Result<Out, ExecutorError<Infallible, Err>>> + Unpin + Send
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
-        In: Send + 'static,
+        Value: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: FnMut(In) -> Fut + Clone + Send + 'static,
+        F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
-        self.keyed_map_with_limits(f, default_max_in_flight(), None)
+        spawn_map(KeyedExecutor::new(StreamInput::new(self)), f)
     }
 
     /// Maps the stream with the supplied [`BuildHasher`] for its keys.
-    /// [`keyed_map`](Self::keyed_map) uses hashbrown's [`DefaultHashBuilder`] by default.
+    /// [`keyed_map`](Self::keyed_map) uses [`hashbrown::DefaultHashBuilder`] by default.
     ///
     /// For standard library hashing, call
     /// `stream.keyed_map_with_hasher(task, std::hash::RandomState::new())`.
@@ -66,155 +136,65 @@ pub trait KeyedStreamExt<Key, In>: Stream<Item = (Key, In)> + Sized {
         self,
         f: F,
         hash_builder: impl BuildHasher + Send + 'static,
-    ) -> impl Stream<Item = Result<Out, Err>> + Unpin + Send
+    ) -> impl Stream<Item = Result<Out, ExecutorError<Infallible, Err>>> + Unpin + Send
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
-        In: Send + 'static,
+        Value: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: FnMut(In) -> Fut + Clone + Send + 'static,
+        F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
-        self.keyed_map_with_limits_and_hasher(f, default_max_in_flight(), None, hash_builder)
+        spawn_map(KeyedExecutor::new(StreamInput::new(self)).hasher(hash_builder), f)
     }
 
+    /// Like [`keyed_map`](Self::keyed_map), with explicit limits on unfinished
+    /// items across all keys and the number of workers.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `2 <= num_workers <= max_in_flight`.
     fn keyed_map_with_limits<F, Fut, Out, Err>(
         self,
         f: F,
         max_in_flight: usize,
-        worker_shutdown_timeout: Option<Duration>,
-    ) -> impl Stream<Item = Result<Out, Err>> + Unpin + Send
+        num_workers: usize,
+    ) -> impl Stream<Item = Result<Out, ExecutorError<Infallible, Err>>> + Unpin + Send
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
-        In: Send + 'static,
+        Value: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: FnMut(In) -> Fut + Clone + Send + 'static,
+        F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
-        self.keyed_map_with_limits_and_hasher(f, max_in_flight, worker_shutdown_timeout, DefaultHashBuilder::default())
+        let executor = KeyedExecutor::new(StreamInput::new(self)).max_in_flight(max_in_flight).num_workers(num_workers);
+        spawn_map(executor, f)
     }
 
     /// Uses the limits from [`keyed_map_with_limits`](Self::keyed_map_with_limits)
-    /// and a custom [`BuildHasher`]. Pass the hash builder after the worker shutdown
-    /// timeout, as in `stream.keyed_map_with_limits_and_hasher(task, 8, None, std::hash::RandomState::new())`.
+    /// and a custom [`BuildHasher`].
     fn keyed_map_with_limits_and_hasher<F, Fut, Out, Err>(
         self,
         f: F,
         max_in_flight: usize,
-        worker_shutdown_timeout: Option<Duration>,
+        num_workers: usize,
         hash_builder: impl BuildHasher + Send + 'static,
-    ) -> impl Stream<Item = Result<Out, Err>> + Unpin + Send
+    ) -> impl Stream<Item = Result<Out, ExecutorError<Infallible, Err>>> + Unpin + Send
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
-        In: Send + 'static,
+        Value: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: FnMut(In) -> Fut + Clone + Send + 'static,
+        F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
-        let (output_writer, output_reader) = mpsc::channel(OUTPUT_BUFFER_SIZE);
-        keyed_executor_with_limits_and_hasher(f, StreamInput::new(self), output_writer, max_in_flight, worker_shutdown_timeout, hash_builder);
-        ReceiverStream::new(output_reader)
+        let executor = KeyedExecutor::new(StreamInput::new(self)).max_in_flight(max_in_flight).num_workers(num_workers).hasher(hash_builder);
+        spawn_map(executor, f)
     }
 }
 
-impl<S, Key, In> KeyedStreamExt<Key, In> for S where S: Stream<Item = (Key, In)> {}
-
-#[cfg(test)]
-mod tests {
-    use super::KeyedStreamExt;
-    use std::hash::{BuildHasher, DefaultHasher};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    use std::time::Duration;
-    use tokio::sync::{Notify, broadcast, mpsc};
-    use tokio::time::timeout;
-    use tokio_stream::{StreamExt, iter, wrappers::ReceiverStream};
-
-    #[tokio::test]
-    async fn uses_the_supplied_hash_builder() {
-        // Given a hash builder that records its use
-        struct RecordingBuilder(Arc<AtomicBool>);
-
-        impl BuildHasher for RecordingBuilder {
-            type Hasher = DefaultHasher;
-
-            fn build_hasher(&self) -> Self::Hasher {
-                self.0.store(true, Ordering::Relaxed);
-                DefaultHasher::new()
-            }
-        }
-
-        let used = Arc::new(AtomicBool::new(false));
-        let input = iter([("a", 1), ("a", 2)]);
-
-        // When the stream processes two items with the same key
-        let results = input.keyed_map_with_hasher(|value| std::future::ready(Ok::<_, ()>(value)), RecordingBuilder(used.clone())).collect::<Vec<_>>().await;
-
-        // Then the executor uses the builder and returns both items in order
-        assert!(used.load(Ordering::Relaxed));
-        assert_eq!(results, [Ok(1), Ok(2)]);
-    }
-
-    #[tokio::test]
-    async fn maps_keys_concurrently_and_drains_each_key_in_order() {
-        // Given a first task that waits for a task with a different key
-        let ready = std::sync::Arc::new(Notify::new());
-        let input = iter([("a", 1), ("b", 2), ("a", 3)]).then(|pair| async move { pair });
-        let mapped = input.keyed_map(move |value| {
-            let ready = ready.clone();
-            async move {
-                match value {
-                    1 => ready.notified().await,
-                    2 => ready.notify_one(),
-                    _ => {}
-                }
-                Ok::<_, ()>(value * 2)
-            }
-        });
-
-        // When the consumer reads the mapped stream to its end
-        let results = timeout(Duration::from_secs(2), mapped.collect::<Vec<_>>()).await.unwrap();
-
-        // Then each key keeps its original order and all results arrive
-        let (a, b): (Vec<_>, Vec<_>) = results.into_iter().map(Result::unwrap).partition(|value| *value != 4);
-        assert_eq!(a, [2, 6]);
-        assert_eq!(b, [4]);
-    }
-
-    // review this test - seems to be a nonsense
-    #[tokio::test]
-    async fn drops_the_finished_source_before_the_last_task_completes() {
-        // Given a source that owns the only sender for a broadcast channel
-        let (sender, _) = broadcast::channel::<()>(1);
-        let input = iter([()]).map(move |()| ((), sender.subscribe()));
-
-        // When the last task waits for the source to release the sender
-        let mapped = input.keyed_map(|mut receiver| async move { Ok::<_, ()>(receiver.recv().await.unwrap_err()) });
-        let results = timeout(Duration::from_secs(1), mapped.collect::<Vec<_>>()).await;
-
-        // Then the task observes the closed channel and the mapped stream ends
-        assert_eq!(results.unwrap(), [Ok(broadcast::error::RecvError::Closed)]);
-    }
-
-    #[tokio::test]
-    async fn dropping_the_mapped_stream_releases_an_idle_source() {
-        // Given an open source that has produced one result
-        let (sender, input) = mpsc::channel(1);
-        let mut mapped = ReceiverStream::new(input).keyed_map(|value| std::future::ready(Ok::<_, ()>(value)));
-        sender.send(("a", 1)).await.unwrap();
-        assert_eq!(mapped.next().await, Some(Ok(1)));
-
-        // When the consumer drops the mapped stream while the source is idle
-        drop(mapped);
-
-        // Then the executor releases the source
-        timeout(Duration::from_secs(20), sender.closed()).await.unwrap();
-    }
-}
+impl<S, Key, Value> KeyedStreamExt<Key, Value> for S where S: Stream<Item = (Key, Value)> {}

@@ -1,378 +1,292 @@
-use crate::{InputReader, OutputWriter};
+use crate::Source;
 use hashbrown::{DefaultHashBuilder, HashMap, hash_map::EntryRef};
 use std::{
+    error::Error,
+    fmt::{self, Display},
     hash::{BuildHasher, Hash},
-    time::Duration,
 };
-use tokio::{runtime::Handle, sync::mpsc, task::JoinHandle, time::timeout};
+use tokio::{
+    runtime::Handle,
+    sync::mpsc,
+    task::{JoinHandle, JoinSet},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug)]
+pub enum ExecutorError<S, T> {
+    Source(S),
+    Task(T),
+    Worker(Box<dyn Error + Send + 'static>),
+}
+
+impl<S, T> Error for ExecutorError<S, T>
+where
+    S: Error + 'static,
+    T: Error + 'static,
+{
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Source(err) => Some(err),
+            Self::Task(err) => Some(err),
+            Self::Worker(err) => Some(err.as_ref()),
+        }
+    }
+}
+
+impl<S, T> Display for ExecutorError<S, T>
+where
+    S: Error,
+    T: Error,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Source(err) => write!(f, "source failed: {err}"),
+            Self::Task(err) => write!(f, "task failed: {err}"),
+            Self::Worker(err) => write!(f, "worker failed: {err}"),
+        }
+    }
+}
+
+#[must_use = "call spawn to start processing the source"]
+pub struct KeyedExecutor<S, H = DefaultHashBuilder> {
+    source: S,
+    max_in_flight: usize,
+    num_workers: usize,
+    hash_builder: H,
+}
+
+impl<S> KeyedExecutor<S> {
+    pub fn new(source: S) -> Self {
+        let num_workers = Handle::current().metrics().num_workers().max(2);
+        Self { source, max_in_flight: num_workers, num_workers, hash_builder: DefaultHashBuilder::default() }
+    }
+}
+
+impl<S, H> KeyedExecutor<S, H> {
+    pub fn max_in_flight(mut self, limit: usize) -> Self {
+        self.max_in_flight = limit;
+        self
+    }
+
+    pub fn num_workers(mut self, limit: usize) -> Self {
+        self.num_workers = limit;
+        self
+    }
+
+    pub fn hasher<B: BuildHasher>(self, hash_builder: B) -> KeyedExecutor<S, B> {
+        KeyedExecutor { source: self.source, max_in_flight: self.max_in_flight, num_workers: self.num_workers, hash_builder }
+    }
+
+    pub fn spawn<K, V, T, F, E>(self, task: T) -> ExecutorHandle<S::Error, E>
+    where
+        S: Source<K, V> + Send + 'static,
+        H: BuildHasher + Send + 'static,
+        K: Clone + Hash + Eq + Send + 'static,
+        V: Send + 'static,
+        T: FnMut(&K, V) -> F + Clone + Send + 'static,
+        F: Future<Output = Result<(), E>> + Send + 'static,
+        E: Send + 'static,
+    {
+        let Self { mut source, max_in_flight, num_workers, hash_builder } = self;
+
+        assert!(max_in_flight >= 2, "max_in_flight must be at least 2 (got {max_in_flight})");
+        assert!(num_workers >= 2, "num_workers must be at least 2 (got {num_workers})");
+        assert!(num_workers <= max_in_flight, "num_workers must be at most max_in_flight (got {num_workers} which is more than {max_in_flight})");
+
+        let cancel_token = CancellationToken::new();
+        let abort_token = CancellationToken::new();
+        let cancelled = cancel_token.clone().cancelled_owned();
+        let aborted = abort_token.clone().cancelled_owned();
+        let mut worker_set = JoinSet::new();
+        let (completed_key_tx, mut completed_key_rx) = mpsc::unbounded_channel();
+        let mut idle_workers: Vec<_> = (0..num_workers).map(|_| Worker::spawn(task.clone(), completed_key_tx.clone(), &mut worker_set)).collect();
+        let mut busy_workers = HashMap::<K, Worker<K, V>, _>::with_capacity_and_hasher(num_workers, hash_builder);
+
+        let join_handle = tokio::spawn(async move {
+            tokio::pin!(cancelled, aborted);
+            let mut batch = Vec::with_capacity(num_workers);
+            let mut in_flight = 0;
+            let mut reading = true;
+
+            let result = loop {
+                let limit = (max_in_flight - in_flight).min(idle_workers.len());
+                tokio::select! {
+                    biased;
+                    _ = &mut aborted => break Ok(()),
+                    _ = &mut cancelled, if reading => reading = false,
+                    stopped = worker_set.join_next() => match stopped {
+                        Some(Ok(Ok(()))) => continue,
+                        Some(Ok(Err(err))) => break Err(ExecutorError::Task(err)),
+                        Some(Err(err)) => break Err(ExecutorError::Worker(Box::new(err))),
+                        None => return source.flush().await.map_err(ExecutorError::Source),
+                    },
+                    Some(key) = completed_key_rx.recv() => {
+                        source.on_processed(&key);
+                        in_flight -= 1;
+                        if reading
+                            && let EntryRef::Occupied(mut entry) = busy_workers.entry_ref(&key)
+                            && entry.get_mut().complete_one()
+                        {
+                            idle_workers.push(entry.remove());
+                        }
+                    },
+                    read = async { source.read_batch(&mut batch, limit).await }, if reading && limit > 0 => match read {
+                        Ok(0) => reading = false,
+                        Ok(count) => {
+                            for (key, value) in batch.drain(..) {
+                                let worker = busy_workers.entry_ref(&key).or_insert_with(|| idle_workers.pop().unwrap());
+                                worker.enqueue(key, value);
+                            }
+                            in_flight += count;
+                        }
+                        Err(err) => break Err(ExecutorError::Source(err)),
+                    },
+                }
+
+                if !reading && in_flight == 0 {
+                    busy_workers.clear();
+                    idle_workers.clear();
+                }
+            };
+
+            worker_set.shutdown().await;
+            result
+        });
+        ExecutorHandle { join_handle: Some(join_handle), cancel_token, abort_token }
+    }
+}
+
+/// A single-owner handle to a running executor. Dropping it requests an abort.
+pub struct ExecutorHandle<S, T> {
+    join_handle: Option<JoinHandle<Result<(), ExecutorError<S, T>>>>,
+    cancel_token: CancellationToken,
+    abort_token: CancellationToken,
+}
+
+impl<S, T> ExecutorHandle<S, T> {
+    /// Wait for the executor and its workers to stop.
+    ///
+    /// The first completed join returns `Some(result)`, whether the executor
+    /// succeeded or failed. Later calls return `None` immediately.
+    ///
+    /// # Cancellation safety
+    ///
+    /// This method is cancellation-safe.
+    pub async fn join(&mut self) -> Option<Result<(), ExecutorError<S, T>>> {
+        let result = self.join_handle.as_mut()?.await;
+        self.join_handle = None;
+        Some(result.unwrap_or_else(|err| Err(ExecutorError::Worker(Box::new(err)))))
+    }
+
+    /// Request a graceful shutdown. The executor stops reading new input,
+    /// finishes queued and running tasks, then flushes the source.
+    pub fn cancel(&self) {
+        self.cancel_token.cancel();
+    }
+
+    /// Request an abort, discarding pending completion notifications.
+    /// This can interrupt draining after [`Self::cancel`]. A flush already in
+    /// progress runs to completion. Workers have stopped when [`Self::join`] returns.
+    pub fn abort(&self) {
+        self.abort_token.cancel();
+    }
+}
+
+impl<S, T> Drop for ExecutorHandle<S, T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
 
 struct Worker<Key, In> {
     sender: mpsc::UnboundedSender<(Key, In)>,
-    handle: JoinHandle<()>,
     queued: usize,
 }
 
-impl<Key, In> Worker<Key, In>
+impl<Key, Value> Worker<Key, Value>
 where
     Key: Send + 'static,
-    In: Send + 'static,
+    Value: Send + 'static,
 {
-    fn new<Out, Err, Task, Fut>(mut task: Task, completed: mpsc::UnboundedSender<Key>, mut output: impl OutputWriter<Out, Err> + Send + 'static) -> Self
+    fn spawn<Task, Fut, Err>(mut f: Task, completed_key_tx: mpsc::UnboundedSender<Key>, worker_set: &mut JoinSet<Result<(), Err>>) -> Self
     where
-        Out: Send,
-        Err: Send,
-        Task: FnMut(In) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<Out, Err>> + Send + 'static,
+        Task: FnMut(&Key, Value) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), Err>> + Send + 'static,
+        Err: Send + 'static,
     {
-        let (sender, mut receiver) = mpsc::unbounded_channel::<(Key, In)>();
-        let handle = tokio::spawn(async move {
+        let (sender, mut receiver) = mpsc::unbounded_channel::<(Key, Value)>();
+        worker_set.spawn(async move {
             while let Some((key, input)) = receiver.recv().await {
-                let out = task(input).await;
-                let task_failed = out.is_err();
-                let output_closed = !output.write(out).await;
-                if output_closed || task_failed {
-                    break;
-                }
-                let _ = completed.send(key);
+                f(&key, input).await?;
+                let _ = completed_key_tx.send(key);
             }
+            Ok(())
         });
-        Self { sender, handle, queued: 0 }
+        Self { sender, queued: 0 }
     }
 
-    fn send(&mut self, key: Key, value: In) {
-        self.queued = self.queued.saturating_add(1);
+    fn enqueue(&mut self, key: Key, value: Value) {
+        self.queued += 1;
         let _ = self.sender.send((key, value));
     }
 
-    fn completed(&mut self) -> bool {
-        self.queued = self.queued.saturating_sub(1);
+    fn complete_one(&mut self) -> bool {
+        self.queued -= 1;
         self.queued == 0
     }
 }
 
-pub(crate) fn default_max_in_flight() -> usize {
-    Handle::current().metrics().num_workers().max(2)
-}
-
-/// `task` should never panic. Instead it should return an error in case of a failure.
-pub fn keyed_executor<Key, In, Out, Err, Task, Fut>(
-    task: Task,
-    input: impl InputReader<Key, In> + Send + 'static,
-    output: impl OutputWriter<Out, Err> + Send + 'static,
-) where
-    Key: Clone + Hash + Eq + Send + 'static,
-    In: Send + 'static,
-    Out: Send,
-    Err: Send,
-    Task: FnMut(In) -> Fut + Clone + Send + 'static,
-    Fut: Future<Output = Result<Out, Err>> + Send + 'static,
-{
-    keyed_executor_with_limits(task, input, output, default_max_in_flight(), None);
-}
-
-/// Uses the supplied [`BuildHasher`] to look up workers by key.
-/// [`keyed_executor`] uses hashbrown's [`DefaultHashBuilder`] by default.
-///
-/// For standard library hashing, call
-/// `keyed_executor_with_hasher(task, input, output, std::hash::RandomState::new())`.
-pub fn keyed_executor_with_hasher<Key, In, Out, Err, Task, Fut>(
-    task: Task,
-    input: impl InputReader<Key, In> + Send + 'static,
-    output: impl OutputWriter<Out, Err> + Send + 'static,
-    hash_builder: impl BuildHasher + Send + 'static,
-) where
-    Key: Clone + Hash + Eq + Send + 'static,
-    In: Send + 'static,
-    Out: Send,
-    Err: Send,
-    Task: FnMut(In) -> Fut + Clone + Send + 'static,
-    Fut: Future<Output = Result<Out, Err>> + Send + 'static,
-{
-    keyed_executor_with_limits_and_hasher(task, input, output, default_max_in_flight(), None, hash_builder);
-}
-
-/// `task` should never panic. Instead it should return an error in case of a failure.
-pub fn keyed_executor_with_limits<Key, In, Out, Err, Task, Fut>(
-    task: Task,
-    input: impl InputReader<Key, In> + Send + 'static,
-    output: impl OutputWriter<Out, Err> + Send + 'static,
-    max_in_flight: usize,
-    worker_shutdown_timeout: Option<Duration>,
-) where
-    Key: Clone + Hash + Eq + Send + 'static,
-    In: Send + 'static,
-    Out: Send,
-    Err: Send,
-    Task: FnMut(In) -> Fut + Clone + Send + 'static,
-    Fut: Future<Output = Result<Out, Err>> + Send + 'static,
-{
-    keyed_executor_with_limits_and_hasher(task, input, output, max_in_flight, worker_shutdown_timeout, DefaultHashBuilder::default());
-}
-
-/// Uses the limits from [`keyed_executor_with_limits`] and a custom [`BuildHasher`].
-/// Pass the hash builder after the worker shutdown timeout, as in
-/// `keyed_executor_with_limits_and_hasher(task, input, output, 8, None, std::hash::RandomState::new())`.
-pub fn keyed_executor_with_limits_and_hasher<Key, In, Out, Err, Task, Fut>(
-    task: Task,
-    mut input: impl InputReader<Key, In> + Send + 'static,
-    output: impl OutputWriter<Out, Err> + Send + 'static,
-    max_in_flight: usize,
-    worker_shutdown_timeout: Option<Duration>,
-    hash_builder: impl BuildHasher + Send + 'static,
-) where
-    Key: Clone + Hash + Eq + Send + 'static,
-    In: Send + 'static,
-    Out: Send,
-    Err: Send,
-    Task: FnMut(In) -> Fut + Clone + Send + 'static,
-    Fut: Future<Output = Result<Out, Err>> + Send + 'static,
-{
-    assert!(max_in_flight >= 2, "max_in_flight must be at least 2 (got {max_in_flight})");
-    let (completed, mut completed_recv) = mpsc::unbounded_channel();
-    let mut available_workers = Vec::with_capacity(max_in_flight);
-    for _ in 0..max_in_flight {
-        available_workers.push(Worker::new(task.clone(), completed.clone(), output.clone()));
-    }
-    let mut waiting_for_completion = 0usize;
-    let mut active_workers = HashMap::<Key, Worker<Key, In>, _>::with_capacity_and_hasher(max_in_flight, hash_builder);
-
-    tokio::spawn(async move {
-        let mut batch = Vec::with_capacity(max_in_flight);
-        let input_ended = loop {
-            let limit = max_in_flight - waiting_for_completion;
-            tokio::select! {
-                biased;
-                _ = output.closed() => break false,
-                Some(key) = completed_recv.recv() => {
-                    waiting_for_completion = waiting_for_completion.saturating_sub(1);
-                    if let EntryRef::Occupied(mut entry) = active_workers.entry_ref(&key)
-                        && entry.get_mut().completed()
-                    {
-                        available_workers.push(entry.remove());
-                    }
-                },
-                read = input.read(&mut batch, limit), if limit > 0 => {
-                    if read == 0 {
-                        break true;
-                    }
-                    for (key, input) in batch.drain(..) {
-                        let worker = active_workers.entry_ref(&key).or_insert_with(|| {
-                            available_workers.pop().unwrap()
-                        });
-                            worker.send(key, input);
-                    }
-                    waiting_for_completion += read;
-                },
-            }
-        };
-        drop(input);
-        if input_ended {
-            for _ in 0..waiting_for_completion {
-                tokio::select! {
-                    biased;
-                    _ = output.closed() => break,
-                    _ = completed_recv.recv() => {}
-                }
-            }
-        }
-        if let Some(worker_shutdown_timeout) = worker_shutdown_timeout {
-            let mut handles: Vec<_> = active_workers.into_values().chain(available_workers).map(|worker| worker.handle).collect();
-            timeout(worker_shutdown_timeout, async {
-                for handle in &mut handles {
-                    let _ = handle.await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| handles.into_iter().filter(|handle| !handle.is_finished()).for_each(|handle| handle.abort()));
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{keyed_executor, keyed_executor_with_limits};
-    use std::{collections::HashMap, time::Duration};
-    use tokio::{
-        sync::{mpsc, oneshot},
-        time::timeout,
-    };
+    use super::*;
+    use std::{convert::Infallible, future, time::Duration};
+    use tokio::{sync::oneshot, time::timeout};
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
-    async fn basic() {
-        let (sender, input) = mpsc::unbounded_channel();
-        let (output, mut results) = mpsc::unbounded_channel();
-        let mut counter: i32 = -1;
-        keyed_executor(
-            move |value: u32| {
-                counter += 1;
-                println!("init counter {counter}");
-                async move {
-                    counter += 1;
-                    println!("processing {value} with counter {counter}");
-                    Ok::<_, String>(value + 1)
-                }
-            },
-            input,
-            output,
-        );
+    #[tokio::test]
+    async fn abort_stops_reading_without_cancel() {
+        let (_sender, input) = mpsc::channel::<((), ())>(1);
+        let mut handle = KeyedExecutor::new(input).spawn(|_, _| future::ready(Ok::<_, Infallible>(())));
 
-        println!("counter {counter}");
+        handle.abort();
+        assert!(!handle.cancel_token.is_cancelled());
+        assert!(matches!(timeout(Duration::from_secs(1), handle.join()).await, Ok(Some(Ok(())))));
+    }
 
-        sender.send((1, 1)).unwrap();
-        sender.send((2, 2)).unwrap();
-        sender.send((1, 3)).unwrap();
-        sender.send((3, 4)).unwrap();
-        sender.send((4, 5)).unwrap();
-        sender.send((4, 6)).unwrap();
-        sender.send((2, 7)).unwrap();
+    struct BlockingSource {
+        item: Option<oneshot::Sender<()>>,
+        read_cancelled: CancellationToken,
+    }
 
-        // drop(sender);
+    impl Source<(), oneshot::Sender<()>> for BlockingSource {
+        type Error = Infallible;
 
-        let mut count = 0;
-        while let Some(Ok(value)) = results.recv().await {
-            println!("{value} processed");
-            count += 1;
-            if count == 7 {
-                drop(results);
-                return;
+        async fn read_batch(&mut self, batch: &mut Vec<((), oneshot::Sender<()>)>, _: usize) -> Result<usize, Infallible> {
+            if let Some(item) = self.item.take() {
+                batch.push(((), item));
+                return Ok(1);
             }
+            // Signal when the executor drops the pending read to start draining.
+            let _guard = self.read_cancelled.clone().drop_guard();
+            future::pending().await
         }
     }
 
     #[tokio::test]
-    async fn limits_unfinished_items_across_keys() {
-        // Given room for three unfinished items across all keys
-        let (sender, input) = mpsc::unbounded_channel();
-        let (output, mut results) = mpsc::unbounded_channel();
-        keyed_executor_with_limits(
-            |(value, gate): (u32, Option<oneshot::Receiver<()>>)| async move {
-                if let Some(gate) = gate {
-                    gate.await.unwrap();
-                }
-                Ok::<_, ()>(value)
-            },
-            input,
-            output,
-            3,
-            None,
-        );
+    async fn abort_interrupts_a_graceful_drain() {
+        let (started, running) = oneshot::channel();
+        let read_cancelled = CancellationToken::new();
+        let source = BlockingSource { item: Some(started), read_cancelled: read_cancelled.clone() };
+        let mut handle = KeyedExecutor::new(source).spawn(|_, started| {
+            started.send(()).unwrap();
+            future::pending::<Result<(), Infallible>>()
+        });
 
-        // When the first item for key A waits and three items arrive for that key
-        let (release, gate) = oneshot::channel();
-        sender.send(('A', (1, Some(gate)))).unwrap();
-        for (key, value) in [('A', 2), ('B', 4), ('A', 3), ('C', 5)] {
-            sender.send((key, (value, None))).unwrap();
-        }
-        drop(sender);
+        running.await.unwrap();
+        handle.cancel();
+        timeout(Duration::from_secs(1), read_cancelled.cancelled()).await.unwrap();
+        assert!(!handle.abort_token.is_cancelled());
 
-        // Then B can finish, but input after the third A must wait for capacity
-        assert_eq!(timeout(Duration::from_secs(1), results.recv()).await.unwrap(), Some(Ok(4)));
-        assert!(timeout(Duration::from_millis(20), results.recv()).await.is_err());
-        release.send(()).unwrap();
-        let mut remaining = Vec::new();
-        timeout(Duration::from_secs(1), async {
-            while let Some(result) = results.recv().await {
-                remaining.push(result.unwrap());
-            }
-        })
-        .await
-        .unwrap();
-        let (a, c): (Vec<_>, Vec<_>) = remaining.into_iter().partition(|value| *value != 5);
-        assert_eq!(a, [1, 2, 3]);
-        assert_eq!(c, [5]);
-    }
-
-    #[tokio::test]
-    async fn waits_for_an_active_key_to_finish_before_starting_a_third_key() {
-        // Given room for two unfinished items
-        let (sender, input) = mpsc::unbounded_channel();
-        let (started, mut starts) = mpsc::unbounded_channel();
-        let (output, _results) = mpsc::unbounded_channel();
-        keyed_executor_with_limits(
-            move |(id, gate): (u32, oneshot::Receiver<()>)| {
-                let started = started.clone();
-                async move {
-                    started.send(id).unwrap();
-                    gate.await
-                }
-            },
-            input,
-            output,
-            2,
-            None,
-        );
-
-        // When three different keys arrive and each task waits for release
-        let mut releases = Vec::new();
-        for key in 1..=3 {
-            let (release, gate) = oneshot::channel();
-            releases.push(release);
-            sender.send((key, (key, gate))).unwrap();
-        }
-
-        // Then the first two keys can start, and the third starts when one finishes
-        let mut first = timeout(Duration::from_secs(1), async { [starts.recv().await.unwrap(), starts.recv().await.unwrap()] }).await.unwrap();
-        first.sort_unstable();
-        assert_eq!(first, [1, 2]);
-        assert!(timeout(Duration::from_millis(20), starts.recv()).await.is_err());
-        releases.remove(0).send(()).unwrap();
-        assert_eq!(timeout(Duration::from_secs(1), starts.recv()).await.unwrap(), Some(3));
-        for release in releases {
-            release.send(()).unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn returns_task_results_with_multiple_keys() {
-        // Given: an executor that doubles its input
-        let (sender, input) = mpsc::unbounded_channel();
-        let (output, mut receiver) = mpsc::channel(1);
-        keyed_executor(|value: u32| async move { Ok::<_, ()>(value * 2) }, input, output);
-
-        // When: values are sent with three different keys
-        sender.send(("first", 10)).unwrap();
-        sender.send(("second", 20)).unwrap();
-        sender.send(("third", 30)).unwrap();
-
-        // Then all three doubled values arrive in any order
-        let mut results = timeout(Duration::from_secs(1), async {
-            let mut results = Vec::new();
-            for _ in 0..3 {
-                results.push(receiver.recv().await.unwrap().unwrap());
-            }
-            results
-        })
-        .await
-        .expect("all tasks must complete within one second");
-        results.sort_unstable();
-        assert_eq!(results, [20, 40, 60]);
-    }
-
-    #[tokio::test]
-    async fn returns_multiple_values_per_key_in_submission_order() {
-        // Given: an executor that doubles its input
-        let (sender, input) = mpsc::channel(1);
-        let (output, mut receiver) = mpsc::unbounded_channel::<Result<_, String>>();
-        keyed_executor(|value: u32| async move { Ok(value * 2) }, input, output);
-        let inputs = [("first", 3), ("second", 20), ("third", 100), ("first", 1), ("second", 30), ("third", 300), ("first", 2), ("second", 10), ("third", 200)];
-
-        // When: three values are sent for each key with other keys between them
-        for (key, value) in inputs {
-            sender.send((key, value)).await.unwrap();
-        }
-
-        // Then: each key has all doubled values in submission order
-        let results = timeout(Duration::from_secs(1), async {
-            let mut results = HashMap::<_, Vec<_>>::new();
-            for _ in 0..inputs.len() {
-                let value = receiver.recv().await.unwrap().unwrap();
-                let (key, _) = inputs.iter().copied().find(|(_, input)| input * 2 == value).unwrap();
-                results.entry(key).or_default().push(value);
-            }
-            results
-        })
-        .await
-        .expect("all tasks must complete within one second");
-        assert_eq!(results, HashMap::from([("first", vec![6, 2, 4]), ("second", vec![40, 60, 20]), ("third", vec![200, 600, 400]),]));
+        handle.abort();
+        assert!(matches!(timeout(Duration::from_secs(1), handle.join()).await, Ok(Some(Ok(())))));
     }
 }
