@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 ///
 /// For each key, the executor processes values in the order it receives them.
 /// Tasks for different keys can finish in any order. Use [`Self::on_processed`]
-/// to record each success and [`Self::flush`] to persist pending acknowledgements.
+/// to record successes and [`Self::flush`] to persist pending acknowledgements.
 ///
 /// # Examples
 ///
@@ -66,8 +66,11 @@ pub trait Source<Key, Value> {
 
     /// Record successful processing of the oldest outstanding item for this key.
     ///
-    /// Called once for each successfully processed item. For each key,
-    /// notifications arrive in the order the items were read. For example,
+    /// During normal operation and graceful shutdown, the executor reports each
+    /// success once. An abort, task error, worker panic, or source read error
+    /// causes the executor to discard pending notifications and skip [`Self::flush`].
+    ///
+    /// For each key, notifications arrive in the order the items were read. For example,
     /// if the keys are `A, B, A`, the notification for `B` can arrive first,
     /// but the first notification for `A` always refers to the first `A`.
     ///

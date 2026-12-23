@@ -187,16 +187,13 @@ impl<S, H> KeyedExecutor<S, H> {
                     stopped = worker_set.join_next() => match stopped {
                         Some(Ok(task_result)) => task_result.map_err(ExecutorError::Task),
                         Some(Err(err)) => Err(ExecutorError::Worker(Box::new(err))),
-                        None => break,
+                        None => return source.flush().await.map_err(ExecutorError::Source),
                     },
                 };
             }
-            if result.is_ok() {
-                source.flush().await.map_err(ExecutorError::Source)
-            } else {
-                worker_set.shutdown().await;
-                result
-            }
+
+            worker_set.shutdown().await;
+            result
         });
         ExecutorHandle { join_handle: Some(join_handle), cancel_handle }
     }
@@ -227,6 +224,8 @@ impl<S, T> ExecutorHandle<S, T> {
         self.cancel_handle.cancel();
     }
 
+    /// Request an abort, discarding pending completion notifications.
+    /// Workers have stopped when [`Self::join`] returns.
     pub fn abort(&self) {
         self.cancel_handle.abort();
     }
