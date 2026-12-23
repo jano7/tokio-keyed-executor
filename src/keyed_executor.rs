@@ -96,101 +96,54 @@ impl<S, H> KeyedExecutor<S, H> {
         let cancel_rx = cancel_handle.clone();
         let mut worker_set = JoinSet::new();
         let (completed_key_tx, mut completed_key_rx) = mpsc::unbounded_channel();
-        let mut idle_workers = Vec::with_capacity(num_workers);
-        for _ in 0..num_workers {
-            idle_workers.push(Worker::spawn(task.clone(), completed_key_tx.clone(), &mut worker_set));
-        }
-        let mut waiting_for_completion = 0usize;
+        let mut idle_workers: Vec<_> = (0..num_workers).map(|_| Worker::spawn(task.clone(), completed_key_tx.clone(), &mut worker_set)).collect();
         let mut busy_workers = HashMap::<K, Worker<K, V>, _>::with_capacity_and_hasher(num_workers, hash_builder);
 
         let join_handle = tokio::spawn(async move {
             let mut batch = Vec::with_capacity(num_workers);
-            let mut result = Ok(());
-            loop {
-                let limit = (max_in_flight - waiting_for_completion).min(idle_workers.len());
+            let mut in_flight = 0;
+            let mut reading = true;
+
+            let result = loop {
+                let limit = (max_in_flight - in_flight).min(idle_workers.len());
                 tokio::select! {
                     biased;
-                    _ = cancel_rx.cancelled_or_aborted() => break,
-                    stopped = worker_set.join_next() => {
-                        result = match stopped {
-                            Some(Ok(Err(err))) => Err(ExecutorError::Task(err)),
-                            Some(Err(err)) => Err(ExecutorError::Worker(Box::new(err))),
-                            Some(Ok(Ok(()))) => unreachable!("worker exited successfully before its sender was dropped"),
-                            None => unreachable!("worker set is empty while the executor is running"),
-                        };
-                        break;
+                    _ = cancel_rx.cancelled_or_aborted(), if reading => reading = false,
+                    _ = cancel_rx.aborted(), if !reading => break Ok(()),
+                    stopped = worker_set.join_next() => match stopped {
+                        Some(Ok(Ok(()))) => continue,
+                        Some(Ok(Err(err))) => break Err(ExecutorError::Task(err)),
+                        Some(Err(err)) => break Err(ExecutorError::Worker(Box::new(err))),
+                        None => return source.flush().await.map_err(ExecutorError::Source),
                     },
                     Some(key) = completed_key_rx.recv() => {
                         source.on_processed(&key);
-                        waiting_for_completion -= 1;
-                        if let EntryRef::Occupied(mut entry) = busy_workers.entry_ref(&key)
-                            && entry.get_mut().queue_completed()
+                        in_flight -= 1;
+                        if reading
+                            && let EntryRef::Occupied(mut entry) = busy_workers.entry_ref(&key)
+                            && entry.get_mut().complete_one()
                         {
                             idle_workers.push(entry.remove());
                         }
-                    }
-                    read_result = source.read_batch(&mut batch, limit), if limit > 0 => {
-                        match read_result {
-                            Ok(read) => {
-                                if read == 0 {
-                                    break;
-                                }
-                                for (key, value) in batch.drain(..) {
-                                    let worker = busy_workers.entry_ref(&key).or_insert_with(|| idle_workers.pop().unwrap());
-                                    worker.enqueue(key, value);
-                                }
-                                waiting_for_completion += read;
-                            },
-                            Err(err) => {
-                                result = Err(ExecutorError::Source(err));
-                                break;
-                            },
-                        }
-                    }
-                }
-            }
-
-            if result.is_ok() {
-                while waiting_for_completion > 0 {
-                    tokio::select! {
-                        biased;
-                        _ = cancel_rx.aborted() => break,
-                        stopped = worker_set.join_next() => {
-                            result = match stopped {
-                                Some(Ok(Err(err))) => Err(ExecutorError::Task(err)),
-                                Some(Err(err)) => Err(ExecutorError::Worker(Box::new(err))),
-                                Some(Ok(Ok(()))) => unreachable!("worker exited successfully before its sender was dropped"),
-                                None => unreachable!("worker set is empty while the executor is running"),
-                            };
-                            break;
-                        },
-                        key = completed_key_rx.recv() => {
-                            match key {
-                                Some(key) => {
-                                    source.on_processed(&key);
-                                    waiting_for_completion -= 1;
-                                },
-                                None => break,
-                            }
-                        },
-                    };
-                }
-            }
-
-            drop(busy_workers);
-            drop(idle_workers);
-
-            while result.is_ok() {
-                result = tokio::select! {
-                    biased;
-                    _ = cancel_rx.aborted() => break,
-                    stopped = worker_set.join_next() => match stopped {
-                        Some(Ok(task_result)) => task_result.map_err(ExecutorError::Task),
-                        Some(Err(err)) => Err(ExecutorError::Worker(Box::new(err))),
-                        None => return source.flush().await.map_err(ExecutorError::Source),
                     },
-                };
-            }
+                    read = async { source.read_batch(&mut batch, limit).await }, if reading && limit > 0 => match read {
+                        Ok(0) => reading = false,
+                        Ok(count) => {
+                            for (key, value) in batch.drain(..) {
+                                let worker = busy_workers.entry_ref(&key).or_insert_with(|| idle_workers.pop().unwrap());
+                                worker.enqueue(key, value);
+                            }
+                            in_flight += count;
+                        }
+                        Err(err) => break Err(ExecutorError::Source(err)),
+                    },
+                }
+
+                if !reading && in_flight == 0 {
+                    busy_workers.clear();
+                    idle_workers.clear();
+                }
+            };
 
             worker_set.shutdown().await;
             result
@@ -265,12 +218,12 @@ where
     }
 
     fn enqueue(&mut self, key: Key, value: Value) {
-        self.queued = self.queued.saturating_add(1);
+        self.queued += 1;
         let _ = self.sender.send((key, value));
     }
 
-    fn queue_completed(&mut self) -> bool {
-        self.queued = self.queued.saturating_sub(1);
+    fn complete_one(&mut self) -> bool {
+        self.queued -= 1;
         self.queued == 0
     }
 }
