@@ -6,7 +6,6 @@
 #![cfg_attr(feature = "stream", doc = "See [`KeyedStreamExt`] for mapping a stream.")]
 #![doc = concat!("\n## ", include_str!("../LICENSE"))]
 
-mod cancel_handle;
 mod keyed_executor;
 mod source;
 #[cfg(feature = "stream")]

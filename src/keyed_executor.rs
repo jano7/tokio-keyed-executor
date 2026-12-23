@@ -1,4 +1,4 @@
-use crate::{Source, cancel_handle::CancelHandle};
+use crate::Source;
 use hashbrown::{DefaultHashBuilder, HashMap, hash_map::EntryRef};
 use std::{
     error::Error,
@@ -10,6 +10,7 @@ use tokio::{
     sync::mpsc,
     task::{JoinHandle, JoinSet},
 };
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
 pub enum ExecutorError<S, T> {
@@ -92,14 +93,17 @@ impl<S, H> KeyedExecutor<S, H> {
         assert!(num_workers >= 2, "num_workers must be at least 2 (got {num_workers})");
         assert!(num_workers <= max_in_flight, "num_workers must be at most max_in_flight (got {num_workers} which is more than {max_in_flight})");
 
-        let cancel_handle = CancelHandle::new();
-        let cancel_rx = cancel_handle.clone();
+        let cancel_token = CancellationToken::new();
+        let abort_token = CancellationToken::new();
+        let cancelled = cancel_token.clone().cancelled_owned();
+        let aborted = abort_token.clone().cancelled_owned();
         let mut worker_set = JoinSet::new();
         let (completed_key_tx, mut completed_key_rx) = mpsc::unbounded_channel();
         let mut idle_workers: Vec<_> = (0..num_workers).map(|_| Worker::spawn(task.clone(), completed_key_tx.clone(), &mut worker_set)).collect();
         let mut busy_workers = HashMap::<K, Worker<K, V>, _>::with_capacity_and_hasher(num_workers, hash_builder);
 
         let join_handle = tokio::spawn(async move {
+            tokio::pin!(cancelled, aborted);
             let mut batch = Vec::with_capacity(num_workers);
             let mut in_flight = 0;
             let mut reading = true;
@@ -108,8 +112,8 @@ impl<S, H> KeyedExecutor<S, H> {
                 let limit = (max_in_flight - in_flight).min(idle_workers.len());
                 tokio::select! {
                     biased;
-                    _ = cancel_rx.cancelled_or_aborted(), if reading => reading = false,
-                    _ = cancel_rx.aborted(), if !reading => break Ok(()),
+                    _ = &mut aborted => break Ok(()),
+                    _ = &mut cancelled, if reading => reading = false,
                     stopped = worker_set.join_next() => match stopped {
                         Some(Ok(Ok(()))) => continue,
                         Some(Ok(Err(err))) => break Err(ExecutorError::Task(err)),
@@ -148,14 +152,15 @@ impl<S, H> KeyedExecutor<S, H> {
             worker_set.shutdown().await;
             result
         });
-        ExecutorHandle { join_handle: Some(join_handle), cancel_handle }
+        ExecutorHandle { join_handle: Some(join_handle), cancel_token, abort_token }
     }
 }
 
 /// A single-owner handle to a running executor. Dropping it requests an abort.
 pub struct ExecutorHandle<S, T> {
     join_handle: Option<JoinHandle<Result<(), ExecutorError<S, T>>>>,
-    cancel_handle: CancelHandle,
+    cancel_token: CancellationToken,
+    abort_token: CancellationToken,
 }
 
 impl<S, T> ExecutorHandle<S, T> {
@@ -173,14 +178,17 @@ impl<S, T> ExecutorHandle<S, T> {
         Some(result.unwrap_or_else(|err| Err(ExecutorError::Worker(Box::new(err)))))
     }
 
+    /// Request a graceful shutdown. The executor stops reading new input,
+    /// finishes queued and running tasks, then flushes the source.
     pub fn cancel(&self) {
-        self.cancel_handle.cancel();
+        self.cancel_token.cancel();
     }
 
     /// Request an abort, discarding pending completion notifications.
-    /// Workers have stopped when [`Self::join`] returns.
+    /// This can interrupt draining after [`Self::cancel`]. A flush already in
+    /// progress runs to completion. Workers have stopped when [`Self::join`] returns.
     pub fn abort(&self) {
-        self.cancel_handle.abort();
+        self.abort_token.cancel();
     }
 }
 
@@ -225,5 +233,60 @@ where
     fn complete_one(&mut self) -> bool {
         self.queued -= 1;
         self.queued == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{convert::Infallible, future, time::Duration};
+    use tokio::{sync::oneshot, time::timeout};
+
+    #[tokio::test]
+    async fn abort_stops_reading_without_cancel() {
+        let (_sender, input) = mpsc::channel::<((), ())>(1);
+        let mut handle = KeyedExecutor::new(input).spawn(|_, _| future::ready(Ok::<_, Infallible>(())));
+
+        handle.abort();
+        assert!(!handle.cancel_token.is_cancelled());
+        assert!(matches!(timeout(Duration::from_secs(1), handle.join()).await, Ok(Some(Ok(())))));
+    }
+
+    struct BlockingSource {
+        item: Option<oneshot::Sender<()>>,
+        read_cancelled: CancellationToken,
+    }
+
+    impl Source<(), oneshot::Sender<()>> for BlockingSource {
+        type Error = Infallible;
+
+        async fn read_batch(&mut self, batch: &mut Vec<((), oneshot::Sender<()>)>, _: usize) -> Result<usize, Infallible> {
+            if let Some(item) = self.item.take() {
+                batch.push(((), item));
+                return Ok(1);
+            }
+            // Signal when the executor drops the pending read to start draining.
+            let _guard = self.read_cancelled.clone().drop_guard();
+            future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_interrupts_a_graceful_drain() {
+        let (started, running) = oneshot::channel();
+        let read_cancelled = CancellationToken::new();
+        let source = BlockingSource { item: Some(started), read_cancelled: read_cancelled.clone() };
+        let mut handle = KeyedExecutor::new(source).spawn(|_, started| {
+            started.send(()).unwrap();
+            future::pending::<Result<(), Infallible>>()
+        });
+
+        running.await.unwrap();
+        handle.cancel();
+        timeout(Duration::from_secs(1), read_cancelled.cancelled()).await.unwrap();
+        assert!(!handle.abort_token.is_cancelled());
+
+        handle.abort();
+        assert!(matches!(timeout(Duration::from_secs(1), handle.join()).await, Ok(Some(Ok(())))));
     }
 }
