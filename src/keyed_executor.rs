@@ -135,7 +135,7 @@ impl<S, H> KeyedExecutor<S, H> {
                         Ok(count) => {
                             for (key, value) in batch.drain(..) {
                                 let worker = busy_workers.entry_ref(&key).or_insert_with(|| idle_workers.pop().unwrap());
-                                worker.enqueue(key, value);
+                                worker.submit(key, value);
                             }
                             in_flight += count;
                         }
@@ -219,16 +219,16 @@ where
         T: FnMut(&K, V) -> F + Send + 'static,
         F: Future<Output = Result<(), E>> + Send + 'static,
     {
-        let (sender, mut receiver) = mpsc::unbounded_channel::<(K, V)>();
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel::<(K, V)>();
         let completed_key_tx = self.completed_key_tx.clone();
         self.workers.spawn(async move {
-            while let Some((key, value)) = receiver.recv().await {
+            while let Some((key, value)) = input_rx.recv().await {
                 task(&key, value).await?;
                 let _ = completed_key_tx.send(key);
             }
             Ok(())
         });
-        Worker { sender, pending: 0 }
+        Worker { input_tx, pending: 0 }
     }
 
     async fn join_next<S>(&mut self) -> Option<Result<(), ExecutorError<S, E>>> {
@@ -244,14 +244,14 @@ where
 }
 
 struct Worker<K, V> {
-    sender: mpsc::UnboundedSender<(K, V)>,
+    input_tx: mpsc::UnboundedSender<(K, V)>,
     pending: usize,
 }
 
 impl<K, V> Worker<K, V> {
-    fn enqueue(&mut self, key: K, value: V) {
+    fn submit(&mut self, key: K, value: V) {
         self.pending += 1;
-        let _ = self.sender.send((key, value));
+        let _ = self.input_tx.send((key, value));
     }
 
     fn complete_one(&mut self) -> bool {
