@@ -97,9 +97,8 @@ impl<S, H> KeyedExecutor<S, H> {
         let abort_token = CancellationToken::new();
         let cancelled = cancel_token.clone().cancelled_owned();
         let aborted = abort_token.clone().cancelled_owned();
-        let mut worker_set = JoinSet::new();
-        let (completed_key_tx, mut completed_key_rx) = mpsc::unbounded_channel();
-        let mut idle_workers: Vec<_> = (0..num_workers).map(|_| Worker::spawn(task.clone(), completed_key_tx.clone(), &mut worker_set)).collect();
+        let (mut workers, mut completed_key_rx) = WorkerSet::new();
+        let mut idle_workers: Vec<_> = (0..num_workers).map(|_| workers.spawn(task.clone())).collect();
         let mut busy_workers = HashMap::<K, Worker<K, V>, _>::with_capacity_and_hasher(num_workers, hash_builder);
 
         let join_handle = tokio::spawn(async move {
@@ -114,10 +113,9 @@ impl<S, H> KeyedExecutor<S, H> {
                     biased;
                     _ = &mut aborted => break Ok(()),
                     _ = &mut cancelled, if reading => reading = false,
-                    stopped = worker_set.join_next() => match stopped {
-                        Some(Ok(Ok(()))) => continue,
-                        Some(Ok(Err(err))) => break Err(ExecutorError::Task(err)),
-                        Some(Err(err)) => break Err(ExecutorError::Worker(Box::new(err))),
+                    stopped = workers.join_next() => match stopped {
+                        Some(Ok(())) => continue,
+                        Some(Err(err)) => break Err(err),
                         None => return source.flush().await.map_err(ExecutorError::Source),
                     },
                     Some(key) = completed_key_rx.recv() => {
@@ -151,7 +149,7 @@ impl<S, H> KeyedExecutor<S, H> {
                 }
             };
 
-            worker_set.shutdown().await;
+            workers.shutdown().await;
             result
         });
         ExecutorHandle { join_handle: Some(join_handle), cancel_token, abort_token }
@@ -200,41 +198,65 @@ impl<S, T> Drop for ExecutorHandle<S, T> {
     }
 }
 
-struct Worker<Key, In> {
-    sender: mpsc::UnboundedSender<(Key, In)>,
-    queued: usize,
+struct WorkerSet<K, E> {
+    workers: JoinSet<Result<(), E>>,
+    completed_key_tx: mpsc::UnboundedSender<K>,
 }
 
-impl<Key, Value> Worker<Key, Value>
+impl<K, E> WorkerSet<K, E>
 where
-    Key: Send + 'static,
-    Value: Send + 'static,
+    K: Send + 'static,
+    E: Send + 'static,
 {
-    fn spawn<Task, Fut, Err>(mut f: Task, completed_key_tx: mpsc::UnboundedSender<Key>, worker_set: &mut JoinSet<Result<(), Err>>) -> Self
+    fn new() -> (Self, mpsc::UnboundedReceiver<K>) {
+        let (completed_key_tx, completed_key_rx) = mpsc::unbounded_channel();
+        (Self { workers: JoinSet::new(), completed_key_tx }, completed_key_rx)
+    }
+
+    fn spawn<V, T, F>(&mut self, mut task: T) -> Worker<K, V>
     where
-        Task: FnMut(&Key, Value) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<(), Err>> + Send + 'static,
-        Err: Send + 'static,
+        V: Send + 'static,
+        T: FnMut(&K, V) -> F + Send + 'static,
+        F: Future<Output = Result<(), E>> + Send + 'static,
     {
-        let (sender, mut receiver) = mpsc::unbounded_channel::<(Key, Value)>();
-        worker_set.spawn(async move {
-            while let Some((key, input)) = receiver.recv().await {
-                f(&key, input).await?;
+        let (sender, mut receiver) = mpsc::unbounded_channel::<(K, V)>();
+        let completed_key_tx = self.completed_key_tx.clone();
+        self.workers.spawn(async move {
+            while let Some((key, value)) = receiver.recv().await {
+                task(&key, value).await?;
                 let _ = completed_key_tx.send(key);
             }
             Ok(())
         });
-        Self { sender, queued: 0 }
+        Worker { sender, pending: 0 }
     }
 
-    fn enqueue(&mut self, key: Key, value: Value) {
-        self.queued += 1;
+    async fn join_next<S>(&mut self) -> Option<Result<(), ExecutorError<S, E>>> {
+        Some(match self.workers.join_next().await? {
+            Ok(result) => result.map_err(ExecutorError::Task),
+            Err(err) => Err(ExecutorError::Worker(Box::new(err))),
+        })
+    }
+
+    async fn shutdown(mut self) {
+        self.workers.shutdown().await;
+    }
+}
+
+struct Worker<K, V> {
+    sender: mpsc::UnboundedSender<(K, V)>,
+    pending: usize,
+}
+
+impl<K, V> Worker<K, V> {
+    fn enqueue(&mut self, key: K, value: V) {
+        self.pending += 1;
         let _ = self.sender.send((key, value));
     }
 
     fn complete_one(&mut self) -> bool {
-        self.queued -= 1;
-        self.queued == 0
+        self.pending -= 1;
+        self.pending == 0
     }
 }
 

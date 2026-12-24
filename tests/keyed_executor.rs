@@ -1,6 +1,6 @@
 use std::{convert::Infallible, future, sync::Arc};
 use tokio::sync::{Notify, mpsc};
-use tokio_keyed_executor::{ExecutorError, KeyedExecutor, Source};
+use tokio_keyed_executor::{ExecutorError, ExecutorHandle, KeyedExecutor, Source};
 
 struct RecordingSource {
     input: mpsc::UnboundedReceiver<(char, u8)>,
@@ -102,5 +102,14 @@ async fn task_error_while_draining_skips_flush() {
     let mut handle = executor.spawn(|_, value| future::ready(Err(value)));
 
     assert!(matches!(handle.join().await, Some(Err(ExecutorError::Task(1)))));
+    assert_eq!(flushes.recv().await, None);
+}
+
+#[tokio::test]
+async fn worker_panic_reports_worker_error_and_skips_flush() {
+    let (executor, mut flushes) = executor(&[('a', 1)]);
+    let mut handle: ExecutorHandle<_, Infallible> = executor.spawn(|_, _| async { panic!("worker panic") });
+
+    assert!(matches!(handle.join().await, Some(Err(ExecutorError::Worker(_)))));
     assert_eq!(flushes.recv().await, None);
 }
