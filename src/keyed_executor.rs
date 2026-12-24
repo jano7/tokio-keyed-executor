@@ -130,6 +130,8 @@ impl<S, H> KeyedExecutor<S, H> {
                             idle_workers.push(entry.remove());
                         }
                     },
+                    // select! evaluates expressions even for disabled branches, but only polls enabled ones.
+                    // The async wrapper ensures read_batch is called only when the wrapper is polled.
                     read = async { source.read_batch(&mut batch, limit).await }, if reading && limit > 0 => match read {
                         Ok(0) => reading = false,
                         Ok(count) => {
