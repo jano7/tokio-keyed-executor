@@ -8,19 +8,19 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt};
 
-struct StreamInput<S> {
-    stream: Pin<Box<S>>,
+struct StreamInput<Upstream> {
+    stream: Pin<Box<Upstream>>,
 }
 
-impl<S> StreamInput<S> {
-    fn new(stream: S) -> Self {
+impl<Upstream> StreamInput<Upstream> {
+    fn new(stream: Upstream) -> Self {
         Self { stream: Box::pin(stream) }
     }
 }
 
-impl<S, Key, Value> Source<Key, Value> for StreamInput<S>
+impl<Upstream, Key, Value> Source<Key, Value> for StreamInput<Upstream>
 where
-    S: Stream<Item = (Key, Value)> + Send,
+    Upstream: Stream<Item = (Key, Value)> + Send,
     Key: Send,
     Value: Send,
 {
@@ -60,14 +60,17 @@ impl<Out, Err> Stream for MappedStream<Out, Err> {
     }
 }
 
-fn spawn_map<S, Key, Value, F, Fut, Out, Err>(executor: KeyedExecutor<StreamInput<S>, impl BuildHasher + Send + 'static>, mut f: F) -> MappedStream<Out, Err>
+fn spawn_map<Upstream, Key, Value, Mapper, Fut, Out, Err>(
+    executor: KeyedExecutor<StreamInput<Upstream>, impl BuildHasher + Send + 'static>,
+    mut f: Mapper,
+) -> MappedStream<Out, Err>
 where
-    S: Stream<Item = (Key, Value)> + Send + 'static,
+    Upstream: Stream<Item = (Key, Value)> + Send + 'static,
     Key: Clone + Eq + Hash + Send + 'static,
     Value: Send + 'static,
     Out: Send + 'static,
     Err: Send + 'static,
-    F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
+    Mapper: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<Out, Err>> + Send + 'static,
 {
     let (sender, output) = mpsc::channel(OUTPUT_BUFFER_SIZE);
@@ -114,14 +117,14 @@ pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
     /// assert!(readings.next().await.is_none());
     /// # }
     /// ```
-    fn keyed_map<F, Fut, Out, Err>(self, f: F) -> impl Stream<Item = Result<Out, ExecutorError<Infallible, Err>>> + Unpin + Send
+    fn keyed_map<Mapper, Fut, Out, Err>(self, f: Mapper) -> impl Stream<Item = Result<Out, ExecutorError<Infallible, Err>>> + Unpin + Send
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
         Value: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
+        Mapper: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         spawn_map(KeyedExecutor::new(StreamInput::new(self)), f)
@@ -132,9 +135,9 @@ pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
     ///
     /// For standard library hashing, call
     /// `stream.keyed_map_with_hasher(task, std::hash::RandomState::new())`.
-    fn keyed_map_with_hasher<F, Fut, Out, Err>(
+    fn keyed_map_with_hasher<Mapper, Fut, Out, Err>(
         self,
-        f: F,
+        f: Mapper,
         hash_builder: impl BuildHasher + Send + 'static,
     ) -> impl Stream<Item = Result<Out, ExecutorError<Infallible, Err>>> + Unpin + Send
     where
@@ -143,7 +146,7 @@ pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
         Value: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
+        Mapper: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         spawn_map(KeyedExecutor::new(StreamInput::new(self)).hasher(hash_builder), f)
@@ -155,9 +158,9 @@ pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
     /// # Panics
     ///
     /// Panics unless `2 <= num_workers <= max_in_flight`.
-    fn keyed_map_with_limits<F, Fut, Out, Err>(
+    fn keyed_map_with_limits<Mapper, Fut, Out, Err>(
         self,
-        f: F,
+        f: Mapper,
         max_in_flight: usize,
         num_workers: usize,
     ) -> impl Stream<Item = Result<Out, ExecutorError<Infallible, Err>>> + Unpin + Send
@@ -167,7 +170,7 @@ pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
         Value: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
+        Mapper: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let executor = KeyedExecutor::new(StreamInput::new(self)).max_in_flight(max_in_flight).num_workers(num_workers);
@@ -176,9 +179,9 @@ pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
 
     /// Uses the limits from [`keyed_map_with_limits`](Self::keyed_map_with_limits)
     /// and a custom [`BuildHasher`].
-    fn keyed_map_with_limits_and_hasher<F, Fut, Out, Err>(
+    fn keyed_map_with_limits_and_hasher<Mapper, Fut, Out, Err>(
         self,
-        f: F,
+        f: Mapper,
         max_in_flight: usize,
         num_workers: usize,
         hash_builder: impl BuildHasher + Send + 'static,
@@ -189,7 +192,7 @@ pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
         Value: Send + 'static,
         Out: Send + 'static,
         Err: Send + 'static,
-        F: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
+        Mapper: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Result<Out, Err>> + Send + 'static,
     {
         let executor = KeyedExecutor::new(StreamInput::new(self)).max_in_flight(max_in_flight).num_workers(num_workers).hasher(hash_builder);
@@ -197,4 +200,4 @@ pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
     }
 }
 
-impl<S, Key, Value> KeyedStreamExt<Key, Value> for S where S: Stream<Item = (Key, Value)> {}
+impl<Upstream, Key, Value> KeyedStreamExt<Key, Value> for Upstream where Upstream: Stream<Item = (Key, Value)> {}

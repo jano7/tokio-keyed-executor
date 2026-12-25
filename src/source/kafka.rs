@@ -13,9 +13,9 @@ use std::{
 };
 use tokio::{runtime::Handle, time::Instant};
 
-struct Record<K, V> {
-    key: K,
-    value: V,
+struct Record<Key, Value> {
+    key: Key,
+    value: Value,
     partition: TopicPartition,
     offset: i64,
     next: OffsetAndMetadata,
@@ -32,24 +32,24 @@ struct Record<K, V> {
 /// shutdown, then closes the consumer. A failure can replay uncommitted work.
 /// If a rebalance revokes a partition with uncommitted work, the source
 /// stops with an error so the next owner can resume at the committed offset.
-pub struct KafkaSource<K: Send + 'static, V: Send + 'static, C: Consumer<K, V> = KafkaConsumer<K, V>> {
-    consumer: Option<C>,
-    buffered: VecDeque<Record<K, V>>,
-    by_key: HashMap<K, VecDeque<(TopicPartition, i64)>>,
+pub struct KafkaSource<Key: Send + 'static, Value: Send + 'static, Client: Consumer<Key, Value> = KafkaConsumer<Key, Value>> {
+    consumer: Option<Client>,
+    buffered: VecDeque<Record<Key, Value>>,
+    by_key: HashMap<Key, VecDeque<(TopicPartition, i64)>>,
     unfinished: HashMap<TopicPartition, BTreeMap<i64, OffsetAndMetadata>>,
     ready: std::collections::HashMap<TopicPartition, OffsetAndMetadata>,
     commit_interval: Duration,
     last_commit: Instant,
 }
 
-impl<K, V, C> KafkaSource<K, V, C>
+impl<Key, Value, Client> KafkaSource<Key, Value, Client>
 where
-    K: Clone + Eq + Hash + Send + 'static,
-    V: Clone + Send + 'static,
-    C: Consumer<K, V>,
+    Key: Clone + Eq + Hash + Send + 'static,
+    Value: Clone + Send + 'static,
+    Client: Consumer<Key, Value>,
 {
     /// Take ownership of a consumer configured for manual commits.
-    pub fn new(consumer: C) -> Self {
+    pub fn new(consumer: Client) -> Self {
         Self {
             consumer: Some(consumer),
             buffered: VecDeque::new(),
@@ -67,7 +67,7 @@ where
         self
     }
 
-    fn consumer(&mut self) -> Result<&mut C, Error> {
+    fn consumer(&mut self) -> Result<&mut Client, Error> {
         self.consumer.as_mut().ok_or_else(|| Error::local_illegal_state("Kafka source is closed"))
     }
 
@@ -81,7 +81,7 @@ where
         Ok(())
     }
 
-    fn buffer_poll(&mut self, records: ConsumerRecords<K, V>) -> Result<(), Error> {
+    fn buffer_poll(&mut self, records: ConsumerRecords<Key, Value>) -> Result<(), Error> {
         self.check_assignment()?;
         for partition in records.partitions() {
             let batch = records.records_with_partition(partition);
@@ -125,15 +125,15 @@ where
     }
 }
 
-impl<K, V, C> Source<K, V> for KafkaSource<K, V, C>
+impl<Key, Value, Client> Source<Key, Value> for KafkaSource<Key, Value, Client>
 where
-    K: Clone + Eq + Hash + Send + 'static,
-    V: Clone + Send + 'static,
-    C: Consumer<K, V>,
+    Key: Clone + Eq + Hash + Send + 'static,
+    Value: Clone + Send + 'static,
+    Client: Consumer<Key, Value>,
 {
     type Error = Error;
 
-    async fn read_batch(&mut self, buffer: &mut Vec<(K, V)>, limit: usize) -> Result<usize, Error> {
+    async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> Result<usize, Error> {
         if limit == 0 {
             return Ok(0);
         }
@@ -162,7 +162,7 @@ where
         Ok(count)
     }
 
-    fn on_processed(&mut self, key: &K) {
+    fn on_processed(&mut self, key: &Key) {
         let queue = self.by_key.get_mut(key).expect("processed key must have an outstanding record");
         let (partition, offset) = queue.pop_front().unwrap();
         if queue.is_empty() {
@@ -195,7 +195,7 @@ where
     }
 }
 
-impl<K: Send + 'static, V: Send + 'static, C: Consumer<K, V>> Drop for KafkaSource<K, V, C> {
+impl<Key: Send + 'static, Value: Send + 'static, Client: Consumer<Key, Value>> Drop for KafkaSource<Key, Value, Client> {
     fn drop(&mut self) {
         // An abort or task failure skips flush. Release the consumer without committing.
         if let Some(mut consumer) = self.consumer.take()
