@@ -82,7 +82,11 @@ impl<Input, HashBuilder> KeyedExecutor<Input, HashBuilder> {
                         Some(Ok(Ok(()))) => continue,
                         Some(Ok(Err(err))) => break Err(ExecutorError::Task(err)),
                         Some(Err(err)) => break Err(ExecutorError::Worker(Box::new(err))),
-                        None => return source.flush().await.map_err(ExecutorError::Source),
+                        None => return tokio::select! {
+                            biased;
+                            _ = &mut aborted => Ok(()),
+                            result = async { source.flush().await } => result.map_err(ExecutorError::Source),
+                        },
                     },
                     Some(key) = completed_key_rx.recv() => {
                         source.on_processed(&key);
@@ -94,8 +98,6 @@ impl<Input, HashBuilder> KeyedExecutor<Input, HashBuilder> {
                             idle_workers.push(entry.remove());
                         }
                     },
-                    // select! evaluates expressions even for disabled branches, but only polls enabled ones.
-                    // The async wrapper ensures read_batch is called only when the wrapper is polled.
                     read = async { source.read_batch(&mut batch, limit).await }, if reading && limit > 0 => match read {
                         Ok(0) => reading = false,
                         Ok(count) => {

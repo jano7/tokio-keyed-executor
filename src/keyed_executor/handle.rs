@@ -39,8 +39,10 @@ impl<SourceError, TaskError> ExecutorHandle<SourceError, TaskError> {
     }
 
     /// Request an abort, discarding pending completion notifications.
-    /// This can interrupt draining after [`Self::cancel`]. A flush already in
-    /// progress runs to completion. Workers have stopped when [`Self::join`] returns.
+    ///
+    /// This can interrupt draining after [`Self::cancel`]. The executor skips
+    /// the source flush or drops it without retrying if it is already in progress.
+    /// Workers have stopped when [`Self::join`] returns.
     pub fn abort(&self) {
         self.abort_token.cancel();
     }

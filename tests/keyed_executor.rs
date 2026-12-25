@@ -54,6 +54,23 @@ impl Source<(), oneshot::Sender<()>> for BlockingSource {
     }
 }
 
+struct BlockingFlush {
+    started: mpsc::UnboundedSender<()>,
+}
+
+impl Source<(), ()> for BlockingFlush {
+    type Error = Infallible;
+
+    async fn read_batch(&mut self, _: &mut Vec<((), ())>, _: usize) -> Result<usize, Infallible> {
+        Ok(0)
+    }
+
+    async fn flush(&mut self) -> Result<(), Infallible> {
+        self.started.send(()).unwrap();
+        future::pending().await
+    }
+}
+
 fn executor(items: &[(char, u8)]) -> (KeyedExecutor<RecordingSource>, mpsc::UnboundedReceiver<Vec<char>>) {
     let (sender, input) = mpsc::unbounded_channel();
     for &item in items {
@@ -144,6 +161,30 @@ async fn abort_interrupts_a_graceful_drain() {
 
     handle.abort();
     assert!(matches!(timeout(Duration::from_secs(1), handle.join()).await, Ok(Some(Ok(())))));
+}
+
+#[tokio::test]
+async fn abort_interrupts_flush_after_cancel() {
+    let (started, mut flushes) = mpsc::unbounded_channel();
+    let mut handle = KeyedExecutor::new(BlockingFlush { started }).spawn(|_, _| future::ready(Ok::<_, Infallible>(())));
+
+    handle.cancel();
+    assert_eq!(timeout(Duration::from_secs(1), flushes.recv()).await.unwrap(), Some(()));
+    handle.abort();
+
+    assert!(matches!(timeout(Duration::from_secs(1), handle.join()).await, Ok(Some(Ok(())))));
+    assert!(flushes.is_closed());
+    assert_eq!(flushes.recv().await, None);
+}
+
+#[tokio::test]
+async fn dropping_handle_interrupts_flush_at_end_of_input() {
+    let (started, mut flushes) = mpsc::unbounded_channel();
+    let handle = KeyedExecutor::new(BlockingFlush { started }).spawn(|_, _| future::ready(Ok::<_, Infallible>(())));
+
+    assert_eq!(timeout(Duration::from_secs(1), flushes.recv()).await.unwrap(), Some(()));
+    drop(handle);
+    assert_eq!(timeout(Duration::from_secs(1), flushes.recv()).await.unwrap(), None);
 }
 
 #[tokio::test]

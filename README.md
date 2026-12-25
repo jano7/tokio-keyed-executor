@@ -56,7 +56,9 @@ Use `KeyedExecutor::new(input).max_in_flight(8).num_workers(4)` or `stream.keyed
 - `max_in_flight` counts queued and running items across all keys, including tasks waiting to send a result to the mapped stream's bounded output buffer.
 - `num_workers` limits how many keys can run concurrently. Both settings default to the Tokio runtime's worker count, with a minimum of two. The worker count must be at most `max_in_flight`.
 
-To drain work, end the input and await `handle.join()` or read the mapped stream to the end. For channel input, drop all senders. Calling `handle.cancel()` stops new reads and lets queued and running tasks finish. Calling `handle.abort()`, dropping the handle, or dropping the mapped stream requests an abort of outstanding work.
+To drain work, end the input and await `handle.join()` or read the mapped stream to the end. For channel input, drop all senders. Calling `handle.cancel()` stops new reads, lets queued and running tasks finish, then flushes the source.
+
+Calling `handle.abort()`, dropping the handle, or dropping the mapped stream requests an abort. An abort can interrupt both draining and flushing, even after `handle.cancel()`. The executor skips the flush if it hasn't started and drops an in-progress flush without retrying. Some acknowledgements may already have been persisted.
 
 ## Run the `simple_oms` example
 

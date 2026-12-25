@@ -29,7 +29,8 @@ struct Record<Key, Value> {
 ///
 /// Each partition advances independently, up to its first unfinished record.
 /// The source commits progress periodically while reading and on graceful
-/// shutdown, then closes the consumer. A failure can replay uncommitted work.
+/// shutdown, then closes the consumer. An abort can interrupt the final commit
+/// or close. Kafka can redeliver uncommitted records after an abort or failure.
 /// If a rebalance revokes a partition with uncommitted work, the source
 /// stops with an error so the next owner can resume at the committed offset.
 pub struct KafkaSource<Key: Send + 'static, Value: Send + 'static, Client: Consumer<Key, Value> = KafkaConsumer<Key, Value>> {
@@ -197,7 +198,7 @@ where
 
 impl<Key: Send + 'static, Value: Send + 'static, Client: Consumer<Key, Value>> Drop for KafkaSource<Key, Value, Client> {
     fn drop(&mut self) {
-        // An abort or task failure skips flush. Release the consumer without committing.
+        // If flush was skipped or interrupted during commit, close without another commit.
         if let Some(mut consumer) = self.consumer.take()
             && let Ok(handle) = Handle::try_current()
         {

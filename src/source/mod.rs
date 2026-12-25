@@ -67,8 +67,9 @@ pub trait Source<Key, Value> {
     /// Record successful processing of the oldest outstanding item for this key.
     ///
     /// During normal operation and graceful shutdown, the executor reports each
-    /// success once. An abort, task error, worker panic, or source read error
-    /// causes the executor to discard pending notifications and skip [`Self::flush`].
+    /// success once. If the executor aborts before flushing, it discards
+    /// pending notifications and skips [`Self::flush`]. This also happens on
+    /// a task error, worker panic, or source read error.
     ///
     /// For each key, notifications arrive in the order the items were read. For example,
     /// if the keys are `A, B, A`, the notification for `B` can arrive first,
@@ -79,11 +80,10 @@ pub trait Source<Key, Value> {
 
     /// Persist pending acknowledgements recorded by [`Self::on_processed`].
     ///
-    /// Called exactly once during graceful shutdown, after all outstanding
-    /// tasks have completed and their successes have been reported through
-    /// [`Self::on_processed`]. The executor awaits this method before dropping
-    /// the source. If [`Self::read_batch`] returns `Err`, the executor aborts
-    /// without calling this method.
+    /// At the end of input or after [`crate::ExecutorHandle::cancel`], the
+    /// executor calls this method once after all tasks have completed
+    /// successfully and [`Self::on_processed`] has reported every success.
+    /// An earlier abort or error skips the flush.
     ///
     /// The default implementation does nothing and succeeds.
     ///
@@ -93,7 +93,8 @@ pub trait Source<Key, Value> {
     ///
     /// # Cancellation safety
     ///
-    /// This method need not be cancellation-safe.
+    /// This method need not be cancellation-safe. If the executor is aborted
+    /// during a flush, it drops the future and the source without retrying.
     fn flush(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async { Ok(()) }
     }
