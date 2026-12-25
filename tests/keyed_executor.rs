@@ -1,6 +1,10 @@
-use std::{convert::Infallible, future, sync::Arc};
-use tokio::sync::{Notify, mpsc};
+use std::{convert::Infallible, future, sync::Arc, time::Duration};
+use tokio::{
+    sync::{Notify, mpsc, oneshot},
+    time::timeout,
+};
 use tokio_keyed_executor::{ExecutorError, ExecutorHandle, KeyedExecutor, Source};
+use tokio_util::sync::CancellationToken;
 
 struct RecordingSource {
     input: mpsc::UnboundedReceiver<(char, u8)>,
@@ -28,6 +32,25 @@ impl Source<char, u8> for RecordingSource {
     async fn flush(&mut self) -> Result<(), Infallible> {
         self.flushes.send(std::mem::take(&mut self.processed)).unwrap();
         Ok(())
+    }
+}
+
+struct BlockingSource {
+    item: Option<oneshot::Sender<()>>,
+    read_cancelled: CancellationToken,
+}
+
+impl Source<(), oneshot::Sender<()>> for BlockingSource {
+    type Error = Infallible;
+
+    async fn read_batch(&mut self, batch: &mut Vec<((), oneshot::Sender<()>)>, _: usize) -> Result<usize, Infallible> {
+        if let Some(item) = self.item.take() {
+            batch.push(((), item));
+            return Ok(1);
+        }
+        // Signal when the executor drops the pending read to start draining.
+        let _guard = self.read_cancelled.clone().drop_guard();
+        future::pending().await
     }
 }
 
@@ -81,6 +104,15 @@ async fn cancel_finishes_queued_work_without_reading_more() {
 }
 
 #[tokio::test]
+async fn abort_stops_reading_without_cancel() {
+    let (_sender, input) = mpsc::channel::<((), ())>(1);
+    let mut handle = KeyedExecutor::new(input).spawn(|_, _| future::ready(Ok::<_, Infallible>(())));
+
+    handle.abort();
+    assert!(matches!(timeout(Duration::from_secs(1), handle.join()).await, Ok(Some(Ok(())))));
+}
+
+#[tokio::test]
 async fn abort_stops_workers_without_flushing() {
     let (executor, mut flushes) = executor(&[('a', 1)]);
     let (started, mut values) = mpsc::unbounded_channel();
@@ -94,6 +126,24 @@ async fn abort_stops_workers_without_flushing() {
     handle.join().await.unwrap().unwrap();
     assert!(values.is_closed());
     assert_eq!(flushes.recv().await, None);
+}
+
+#[tokio::test]
+async fn abort_interrupts_a_graceful_drain() {
+    let (started, running) = oneshot::channel();
+    let read_cancelled = CancellationToken::new();
+    let source = BlockingSource { item: Some(started), read_cancelled: read_cancelled.clone() };
+    let mut handle = KeyedExecutor::new(source).spawn(|_, started| {
+        started.send(()).unwrap();
+        future::pending::<Result<(), Infallible>>()
+    });
+
+    running.await.unwrap();
+    handle.cancel();
+    timeout(Duration::from_secs(1), read_cancelled.cancelled()).await.unwrap();
+
+    handle.abort();
+    assert!(matches!(timeout(Duration::from_secs(1), handle.join()).await, Ok(Some(Ok(())))));
 }
 
 #[tokio::test]
