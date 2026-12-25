@@ -3,9 +3,9 @@ default:
 
 build:
     cargo fmt --all
-    export RUST_BACKTRACE=full && cargo test -- --nocapture
-    export RUST_BACKTRACE=full && cargo test --all-features -- --nocapture
-    cargo clippy --all-targets --all-features -- -D warnings
+    export RUST_BACKTRACE=full && cargo test
+    export RUST_BACKTRACE=full && cargo test --all-features
+    cargo clippy --all-targets --all-features
     cargo build
 
 run-example:

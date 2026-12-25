@@ -40,13 +40,13 @@ where
 
 const OUTPUT_BUFFER_SIZE: usize = 16;
 
-struct MappedStream<Out, Err> {
-    handle: ExecutorHandle<Infallible, Err>,
-    output: mpsc::Receiver<Out>,
+struct MappedStream<MappedValue, MapperError> {
+    handle: ExecutorHandle<Infallible, MapperError>,
+    output: mpsc::Receiver<MappedValue>,
 }
 
-impl<Out, Err> Stream for MappedStream<Out, Err> {
-    type Item = Result<Out, ExecutorError<Infallible, Err>>;
+impl<MappedValue, MapperError> Stream for MappedStream<MappedValue, MapperError> {
+    type Item = Result<MappedValue, ExecutorError<Infallible, MapperError>>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         // Drain buffered successes before reporting the executor's terminal error.
@@ -60,18 +60,18 @@ impl<Out, Err> Stream for MappedStream<Out, Err> {
     }
 }
 
-fn spawn_map<Upstream, Key, Value, Mapper, Fut, Out, Err>(
+fn spawn_map<Upstream, Key, Value, Mapper, MapperFuture, MappedValue, MapperError>(
     executor: KeyedExecutor<StreamInput<Upstream>, impl BuildHasher + Send + 'static>,
     mut f: Mapper,
-) -> MappedStream<Out, Err>
+) -> MappedStream<MappedValue, MapperError>
 where
     Upstream: Stream<Item = (Key, Value)> + Send + 'static,
     Key: Clone + Eq + Hash + Send + 'static,
     Value: Send + 'static,
-    Out: Send + 'static,
-    Err: Send + 'static,
-    Mapper: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
-    Fut: Future<Output = Result<Out, Err>> + Send + 'static,
+    MappedValue: Send + 'static,
+    MapperError: Send + 'static,
+    Mapper: FnMut(&Key, Value) -> MapperFuture + Clone + Send + 'static,
+    MapperFuture: Future<Output = Result<MappedValue, MapperError>> + Send + 'static,
 {
     let (sender, output) = mpsc::channel(OUTPUT_BUFFER_SIZE);
     let handle = executor.spawn(move |key, value| {
@@ -117,15 +117,18 @@ pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
     /// assert!(readings.next().await.is_none());
     /// # }
     /// ```
-    fn keyed_map<Mapper, Fut, Out, Err>(self, f: Mapper) -> impl Stream<Item = Result<Out, ExecutorError<Infallible, Err>>> + Unpin + Send
+    fn keyed_map<Mapper, MapperFuture, MappedValue, MapperError>(
+        self,
+        f: Mapper,
+    ) -> impl Stream<Item = Result<MappedValue, ExecutorError<Infallible, MapperError>>> + Unpin + Send
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
         Value: Send + 'static,
-        Out: Send + 'static,
-        Err: Send + 'static,
-        Mapper: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
-        Fut: Future<Output = Result<Out, Err>> + Send + 'static,
+        MappedValue: Send + 'static,
+        MapperError: Send + 'static,
+        Mapper: FnMut(&Key, Value) -> MapperFuture + Clone + Send + 'static,
+        MapperFuture: Future<Output = Result<MappedValue, MapperError>> + Send + 'static,
     {
         spawn_map(KeyedExecutor::new(StreamInput::new(self)), f)
     }
@@ -135,19 +138,19 @@ pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
     ///
     /// For standard library hashing, call
     /// `stream.keyed_map_with_hasher(task, std::hash::RandomState::new())`.
-    fn keyed_map_with_hasher<Mapper, Fut, Out, Err>(
+    fn keyed_map_with_hasher<Mapper, MapperFuture, MappedValue, MapperError>(
         self,
         f: Mapper,
         hash_builder: impl BuildHasher + Send + 'static,
-    ) -> impl Stream<Item = Result<Out, ExecutorError<Infallible, Err>>> + Unpin + Send
+    ) -> impl Stream<Item = Result<MappedValue, ExecutorError<Infallible, MapperError>>> + Unpin + Send
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
         Value: Send + 'static,
-        Out: Send + 'static,
-        Err: Send + 'static,
-        Mapper: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
-        Fut: Future<Output = Result<Out, Err>> + Send + 'static,
+        MappedValue: Send + 'static,
+        MapperError: Send + 'static,
+        Mapper: FnMut(&Key, Value) -> MapperFuture + Clone + Send + 'static,
+        MapperFuture: Future<Output = Result<MappedValue, MapperError>> + Send + 'static,
     {
         spawn_map(KeyedExecutor::new(StreamInput::new(self)).hasher(hash_builder), f)
     }
@@ -158,20 +161,20 @@ pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
     /// # Panics
     ///
     /// Panics unless `2 <= num_workers <= max_in_flight`.
-    fn keyed_map_with_limits<Mapper, Fut, Out, Err>(
+    fn keyed_map_with_limits<Mapper, MapperFuture, MappedValue, MapperError>(
         self,
         f: Mapper,
         max_in_flight: usize,
         num_workers: usize,
-    ) -> impl Stream<Item = Result<Out, ExecutorError<Infallible, Err>>> + Unpin + Send
+    ) -> impl Stream<Item = Result<MappedValue, ExecutorError<Infallible, MapperError>>> + Unpin + Send
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
         Value: Send + 'static,
-        Out: Send + 'static,
-        Err: Send + 'static,
-        Mapper: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
-        Fut: Future<Output = Result<Out, Err>> + Send + 'static,
+        MappedValue: Send + 'static,
+        MapperError: Send + 'static,
+        Mapper: FnMut(&Key, Value) -> MapperFuture + Clone + Send + 'static,
+        MapperFuture: Future<Output = Result<MappedValue, MapperError>> + Send + 'static,
     {
         let executor = KeyedExecutor::new(StreamInput::new(self)).max_in_flight(max_in_flight).num_workers(num_workers);
         spawn_map(executor, f)
@@ -179,21 +182,21 @@ pub trait KeyedStreamExt<Key, Value>: Stream<Item = (Key, Value)> + Sized {
 
     /// Uses the limits from [`keyed_map_with_limits`](Self::keyed_map_with_limits)
     /// and a custom [`BuildHasher`].
-    fn keyed_map_with_limits_and_hasher<Mapper, Fut, Out, Err>(
+    fn keyed_map_with_limits_and_hasher<Mapper, MapperFuture, MappedValue, MapperError>(
         self,
         f: Mapper,
         max_in_flight: usize,
         num_workers: usize,
         hash_builder: impl BuildHasher + Send + 'static,
-    ) -> impl Stream<Item = Result<Out, ExecutorError<Infallible, Err>>> + Unpin + Send
+    ) -> impl Stream<Item = Result<MappedValue, ExecutorError<Infallible, MapperError>>> + Unpin + Send
     where
         Self: Send + 'static,
         Key: Clone + Eq + Hash + Send + 'static,
         Value: Send + 'static,
-        Out: Send + 'static,
-        Err: Send + 'static,
-        Mapper: FnMut(&Key, Value) -> Fut + Clone + Send + 'static,
-        Fut: Future<Output = Result<Out, Err>> + Send + 'static,
+        MappedValue: Send + 'static,
+        MapperError: Send + 'static,
+        Mapper: FnMut(&Key, Value) -> MapperFuture + Clone + Send + 'static,
+        MapperFuture: Future<Output = Result<MappedValue, MapperError>> + Send + 'static,
     {
         let executor = KeyedExecutor::new(StreamInput::new(self)).max_in_flight(max_in_flight).num_workers(num_workers).hasher(hash_builder);
         spawn_map(executor, f)
