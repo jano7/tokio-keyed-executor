@@ -21,6 +21,7 @@ const POLL_TIMEOUT: Duration = Duration::from_millis(500);
 /// `commit_sync` before closing, unless some records are still buffered.
 /// Kafka can redeliver uncommitted records, including work that already finished.
 pub struct KafkaSource<Key: Send + 'static, Value: Send + 'static, Client: Consumer<Key, Value> = KafkaConsumer<Key, Value>> {
+    // Only flush and Drop take the consumer, just before closing it.
     consumer: Option<Client>,
     buffered: VecDeque<(Key, Value)>,
     in_flight: usize,
@@ -47,7 +48,7 @@ where
     type Error = Error;
 
     async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> Result<usize, Error> {
-        let consumer = self.consumer.as_mut().ok_or_else(|| Error::local_illegal_state("Kafka source is closed"))?;
+        let consumer = self.consumer.as_mut().unwrap();
         while self.buffered.is_empty() {
             if self.in_flight > 0 {
                 // The executor cancels this read and retries after each completion.
@@ -79,10 +80,8 @@ where
         self.dirty = true;
     }
 
-    async fn flush(&mut self) -> Result<(), Error> {
-        let Some(consumer) = self.consumer.as_mut() else {
-            return Ok(());
-        };
+    async fn flush(mut self) -> Result<(), Error> {
+        let consumer = self.consumer.as_mut().unwrap();
         // Confirm the final positions even if the last commit was asynchronous.
         let commit = if self.in_flight == 0 && self.buffered.is_empty() { consumer.commit_sync().await } else { Ok(()) };
         let close = self.consumer.take().unwrap().close().await;
@@ -204,7 +203,6 @@ mod tests {
         // The mock rejects commits after close but permits another close.
         source.consumer.as_mut().unwrap().close().await.unwrap();
         source.flush().await.unwrap();
-        assert!(source.consumer.is_none());
     }
 
     #[tokio::test]
@@ -235,7 +233,6 @@ mod tests {
         source.on_processed(&'a');
         source.consumer.as_mut().unwrap().close().await.unwrap();
         assert!(source.flush().await.is_err());
-        assert!(source.consumer.is_none());
     }
 
     #[tokio::test]

@@ -43,7 +43,7 @@ use tokio::sync::mpsc;
 ///     }
 /// }
 /// ```
-pub trait Source<Key, Value> {
+pub trait Source<Key, Value>: Sized {
     /// The error returned by [`Self::read_batch`] or [`Self::flush`].
     /// Use [`std::convert::Infallible`] if both operations always succeed.
     type Error: Send + 'static;
@@ -90,7 +90,7 @@ pub trait Source<Key, Value> {
     /// successfully and [`Self::on_processed`] has reported every success.
     /// An earlier abort or error skips the flush.
     ///
-    /// The default implementation does nothing and succeeds.
+    /// The default implementation drops the source and succeeds.
     ///
     /// # Errors
     ///
@@ -100,7 +100,7 @@ pub trait Source<Key, Value> {
     ///
     /// This method need not be cancellation-safe. If the executor is aborted
     /// during a flush, it drops the future and the source without retrying.
-    fn flush(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+    fn flush(self) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async { Ok(()) }
     }
 }

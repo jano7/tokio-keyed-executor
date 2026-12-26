@@ -30,8 +30,8 @@ impl Source<char, u8> for RecordingSource {
         self.processed.push(*key);
     }
 
-    async fn flush(&mut self) -> Result<(), Infallible> {
-        self.flushes.send(std::mem::take(&mut self.processed)).unwrap();
+    async fn flush(self) -> Result<(), Infallible> {
+        self.flushes.send(self.processed).unwrap();
         Ok(())
     }
 }
@@ -66,7 +66,7 @@ impl Source<(), ()> for BlockingFlush {
         Ok(0)
     }
 
-    async fn flush(&mut self) -> Result<(), Infallible> {
+    async fn flush(self) -> Result<(), Infallible> {
         self.started.send(()).unwrap();
         future::pending().await
     }
