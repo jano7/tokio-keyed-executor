@@ -10,10 +10,10 @@ use tokio::runtime::Handle;
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// A Kafka source that owns a consumer configured for manual commits.
+/// A Kafka source subscribed to one or more topics with manual commits.
 ///
-/// Call [`Self::subscribe_with_topics`] before starting the executor. Records
-/// must have both a key and a value. A null key or value is a terminal read error.
+/// Call [`Self::builder`] followed by [`KafkaSourceBuilder::subscribe_with_topics`]
+/// to create a source. A null record key or value is a terminal read error.
 ///
 /// The source waits for every record from a nonempty poll to finish before
 /// calling `commit_async` and polling again. On graceful shutdown it calls
@@ -32,14 +32,31 @@ where
     Key: Send + Sync + 'static,
     Value: Send + Sync + 'static,
 {
-    /// Validate the commit settings and create the Kafka consumer.
+    /// Validate the commit settings and create a consumer ready for subscription.
+    ///
+    /// The executor accepts the source returned by [`KafkaSourceBuilder::subscribe_with_topics`].
+    /// Passing the builder directly fails to compile.
+    ///
+    /// ```compile_fail,E0277
+    /// use confluent_kafka::{common::serialization::StringDeserializer, consumer::ConsumerConfig};
+    /// use tokio_keyed_executor::{KafkaSource, KeyedExecutor};
+    ///
+    /// fn start(config: ConsumerConfig) {
+    ///     let builder = KafkaSource::builder(config, StringDeserializer::new(), StringDeserializer::new()).unwrap();
+    ///     let _ = KeyedExecutor::new(builder);
+    /// }
+    /// ```
     ///
     /// # Errors
     ///
     /// Returns an error if `group.id` is missing or empty, if `enable.auto.commit`
     /// is not `false`, or if [`KafkaConsumer::new`] fails. Automatic commits could
     /// acknowledge records that are still buffered or running.
-    pub fn new(config: ConsumerConfig, key_deserializer: impl Deserializer<Key>, value_deserializer: impl Deserializer<Value>) -> Result<Self, Error> {
+    pub fn builder(
+        config: ConsumerConfig,
+        key_deserializer: impl Deserializer<Key>,
+        value_deserializer: impl Deserializer<Value>,
+    ) -> Result<KafkaSourceBuilder<Key, Value>, Error> {
         if config.get_string(ConsumerConfig::GROUP_ID_CONFIG)?.is_none_or(str::is_empty) {
             return Err(Error::config_message("KafkaSource requires a nonempty group.id"));
         }
@@ -47,7 +64,7 @@ where
             return Err(Error::config_message("KafkaSource requires enable.auto.commit=false"));
         }
         let consumer = KafkaConsumer::new(config, key_deserializer, value_deserializer)?;
-        Ok(Self::from_consumer(consumer))
+        Ok(KafkaSourceBuilder { source: Self::from_consumer(consumer) })
     }
 }
 
@@ -60,10 +77,28 @@ where
     fn from_consumer(consumer: Client) -> Self {
         Self { consumer: Some(consumer), buffered: VecDeque::new(), in_flight: 0, dirty: false }
     }
+}
 
-    /// Subscribe to topics and let Kafka assign partitions to this consumer.
-    pub async fn subscribe_with_topics(&mut self, topics: Vec<String>) -> Result<(), Error> {
-        self.consumer.as_mut().unwrap().subscribe_with_topics(topics).await
+/// A Kafka consumer awaiting topic subscription. Created by [`KafkaSource::builder`].
+#[must_use = "call subscribe_with_topics to obtain a KafkaSource"]
+pub struct KafkaSourceBuilder<Key: Send + Sync + 'static, Value: Send + Sync + 'static> {
+    // Reuse KafkaSource's cleanup if subscription fails or is cancelled.
+    source: KafkaSource<Key, Value>,
+}
+
+impl<Key: Send + Sync + 'static, Value: Send + Sync + 'static> KafkaSourceBuilder<Key, Value> {
+    /// Subscribe to topics and return the source for [`crate::KeyedExecutor::new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the topic list is empty or the consumer fails to subscribe.
+    pub async fn subscribe_with_topics(mut self, topics: Vec<String>) -> Result<KafkaSource<Key, Value>, Error> {
+        // Kafka treats an empty list as an unsubscribe request.
+        if topics.is_empty() {
+            return Err(Error::local_illegal_argument("KafkaSource requires at least one topic"));
+        }
+        self.source.consumer.as_mut().unwrap().subscribe_with_topics(topics).await?;
+        Ok(self.source)
     }
 }
 
@@ -139,7 +174,7 @@ mod tests {
 
     type TestConsumer = MockConsumer<char, i64>;
 
-    fn new_source(group: Option<&str>, auto_commit: Option<&str>) -> Result<KafkaSource<String, String>, Error> {
+    fn new_builder(group: Option<&str>, auto_commit: Option<&str>) -> Result<KafkaSourceBuilder<String, String>, Error> {
         let mut props =
             HashMap::from([("bootstrap.servers".to_string(), "127.0.0.1:9092".to_string()), ("group.protocol".to_string(), "consumer".to_string())]);
         if let Some(group) = group {
@@ -149,13 +184,13 @@ mod tests {
             props.insert("enable.auto.commit".to_string(), auto_commit.to_string());
         }
         let config = ConsumerConfig::new(&props).unwrap();
-        KafkaSource::new(config, StringDeserializer::new(), StringDeserializer::new())
+        KafkaSource::builder(config, StringDeserializer::new(), StringDeserializer::new())
     }
 
     #[test]
     fn rejects_explicit_and_default_auto_commit() {
         for setting in [Some("true"), None] {
-            let error = new_source(Some("orders"), setting).err().unwrap();
+            let error = new_builder(Some("orders"), setting).err().unwrap();
             assert!(error.is_config_error());
             assert!(error.message().contains("enable.auto.commit=false"));
         }
@@ -164,7 +199,7 @@ mod tests {
     #[test]
     fn rejects_missing_or_blank_consumer_group() {
         for group in [None, Some("  ")] {
-            let error = new_source(group, Some("false")).err().unwrap();
+            let error = new_builder(group, Some("false")).err().unwrap();
             assert!(error.is_config_error());
             assert!(error.message().contains("group.id"));
         }
@@ -172,10 +207,19 @@ mod tests {
 
     #[tokio::test]
     async fn creates_and_subscribes_a_manual_commit_consumer() {
-        let mut source = new_source(Some("orders"), Some("false")).unwrap();
-        source.subscribe_with_topics(vec!["orders".to_string()]).await.unwrap();
+        let builder = new_builder(Some("orders"), Some("false")).unwrap();
+        let mut source = builder.subscribe_with_topics(vec!["orders".to_string()]).await.unwrap();
         assert!(source.consumer.as_mut().unwrap().subscription().contains("orders"));
         source.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_topic_lists_and_blank_topic_names() {
+        for topics in [vec![], vec!["orders".to_string(), " ".to_string()]] {
+            let builder = new_builder(Some("orders"), Some("false")).unwrap();
+            let error = builder.subscribe_with_topics(topics).await.err().unwrap();
+            assert!(error.is_local_illegal_argument_error());
+        }
     }
 
     async fn consumer() -> TestConsumer {

@@ -154,8 +154,8 @@ async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
         ("enable.auto.commit".to_string(), "false".to_string()),
     ]);
     let config = ConsumerConfig::new(&props)?;
-    let mut source = KafkaSource::new(config, StringDeserializer::new(), OrderEventDeserializer)?;
-    source.subscribe_with_topics(vec![TOPIC.to_string()]).await?;
+    let builder = KafkaSource::builder(config, StringDeserializer::new(), OrderEventDeserializer)?;
+    let source = builder.subscribe_with_topics(vec![TOPIC.to_string()]).await?;
 
     let order_store = Arc::new(OrderStore::default());
 

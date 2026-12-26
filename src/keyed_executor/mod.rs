@@ -21,7 +21,10 @@ pub struct KeyedExecutor<Input, HashBuilder = DefaultHashBuilder> {
 }
 
 impl<Input> KeyedExecutor<Input> {
-    pub fn new(source: Input) -> Self {
+    pub fn new<Key, Value>(source: Input) -> Self
+    where
+        Input: Source<Key, Value>,
+    {
         let num_workers = Handle::current().metrics().num_workers().max(2);
         Self { source, max_in_flight: num_workers, num_workers, hash_builder: DefaultHashBuilder::default() }
     }

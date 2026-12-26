@@ -6,7 +6,7 @@ pub mod jetstream;
 pub mod kafka;
 
 #[cfg(feature = "kafka")]
-pub use kafka::KafkaSource;
+pub use kafka::{KafkaSource, KafkaSourceBuilder};
 
 use std::convert::Infallible;
 use tokio::sync::mpsc;
