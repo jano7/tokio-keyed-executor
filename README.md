@@ -37,7 +37,9 @@ Both bounded and unbounded Tokio `mpsc` receivers implement `Source`. You can im
 
 Enable the `kafka` feature (Rust 1.95 or later) and pass a subscribed or manually assigned `confluent_kafka` consumer to `KeyedExecutor::new(KafkaSource::new(consumer))`. Configure a consumer group and set `enable.auto.commit=false`. The executor uses each record's key and value. A null key or value stops processing with a source error.
 
-By default, `KafkaSource` commits offsets every five seconds while reading. A commit never advances past an unfinished record in the same partition. Call `handle.cancel()` and await `handle.join()` to drain tasks, commit remaining progress and close the consumer. If a partition with uncommitted work is revoked, the source stops with an error. Kafka can redeliver uncommitted records.
+Each Kafka poll can supply several executor batches. Tasks for different keys can run concurrently within a poll. Once all records from a nonempty poll finish successfully, `KafkaSource` calls `commit_async()` before polling again. One slow task can delay the next poll across all partitions. Choose `max.poll.records` so the executor can process a full poll within `max.poll.interval.ms`.
+
+Call `handle.cancel()` and await `handle.join()` to drain tasks and close the consumer. The source calls `commit_sync()` before closing if it delivered the entire poll. If records are still buffered, it skips the final commit so Kafka can redeliver them. This can also replay completed work since the last successful commit.
 
 ## Map a stream
 
@@ -70,7 +72,7 @@ From the repository root, run:
 cargo run --features kafka --example simple_oms
 ```
 
-Press Ctrl+C to drain the executor and commit the processed offsets.
+Press Ctrl+C to drain the executor and close the Kafka consumer.
 
 If startup fails with `SocketNotFoundError("/var/run/docker.sock")`, check that the daemon is running. If it uses a different socket, set `DOCKER_HOST` to that socket's `unix://` URI before running the example.
 
