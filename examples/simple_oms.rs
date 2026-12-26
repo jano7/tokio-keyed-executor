@@ -3,7 +3,7 @@ use confluent_kafka::{
         Error as KafkaError,
         serialization::{Deserializer, Serializer, StringDeserializer, StringSerializer},
     },
-    consumer::{Consumer, ConsumerConfig, KafkaConsumer},
+    consumer::ConsumerConfig,
     producer::{KafkaProducer, Producer, ProducerConfig, ProducerRecord},
 };
 use serde::{Deserialize, Serialize};
@@ -154,13 +154,12 @@ async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
         ("enable.auto.commit".to_string(), "false".to_string()),
     ]);
     let config = ConsumerConfig::new(&props)?;
-    let mut consumer = KafkaConsumer::new(config, StringDeserializer::new(), OrderEventDeserializer)?;
-
-    consumer.subscribe_with_topics(vec![TOPIC.to_string()]).await?;
+    let mut source = KafkaSource::new(config, StringDeserializer::new(), OrderEventDeserializer)?;
+    source.subscribe_with_topics(vec![TOPIC.to_string()]).await?;
 
     let order_store = Arc::new(OrderStore::default());
 
-    let mut handle = KeyedExecutor::new(KafkaSource::new(consumer)).spawn(move |_, event: OrderEvent| {
+    let mut handle = KeyedExecutor::new(source).spawn(move |_, event: OrderEvent| {
         println!("{event:?}");
         let order_store = order_store.clone();
         async move {
@@ -172,7 +171,7 @@ async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
     });
 
     let result = tokio::select! {
-        result = handle.join() => result,
+        result = handle.join() => result, // TODO retry on error
         signal = shutdown_signal() => {
             signal?;
             println!("shutdown requested");

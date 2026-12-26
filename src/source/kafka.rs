@@ -2,19 +2,18 @@
 
 use crate::Source;
 use confluent_kafka::{
-    common::Error,
-    consumer::{Consumer, KafkaConsumer},
+    common::{Error, serialization::Deserializer},
+    consumer::{Consumer, ConsumerConfig, KafkaConsumer},
 };
 use std::{collections::VecDeque, time::Duration};
 use tokio::runtime::Handle;
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// A source for a subscribed or manually assigned Kafka consumer.
+/// A Kafka source that owns a consumer configured for manual commits.
 ///
-/// Configure a consumer group with `enable.auto.commit=false`. Automatic commits
-/// could acknowledge records that are still buffered or running. Records must
-/// have both a key and a value. A null key or value is a terminal read error.
+/// Call [`Self::subscribe_with_topics`] before starting the executor. Records
+/// must have both a key and a value. A null key or value is a terminal read error.
 ///
 /// The source waits for every record from a nonempty poll to finish before
 /// calling `commit_async` and polling again. On graceful shutdown it calls
@@ -28,14 +27,43 @@ pub struct KafkaSource<Key: Send + 'static, Value: Send + 'static, Client: Consu
     dirty: bool,
 }
 
+impl<Key, Value> KafkaSource<Key, Value>
+where
+    Key: Send + Sync + 'static,
+    Value: Send + Sync + 'static,
+{
+    /// Validate the commit settings and create the Kafka consumer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `group.id` is missing or empty, if `enable.auto.commit`
+    /// is not `false`, or if [`KafkaConsumer::new`] fails. Automatic commits could
+    /// acknowledge records that are still buffered or running.
+    pub fn new(config: ConsumerConfig, key_deserializer: impl Deserializer<Key>, value_deserializer: impl Deserializer<Value>) -> Result<Self, Error> {
+        if config.get_string(ConsumerConfig::GROUP_ID_CONFIG)?.is_none_or(str::is_empty) {
+            return Err(Error::config_message("KafkaSource requires a nonempty group.id"));
+        }
+        if config.get_boolean(ConsumerConfig::ENABLE_AUTO_COMMIT_CONFIG)? != Some(false) {
+            return Err(Error::config_message("KafkaSource requires enable.auto.commit=false"));
+        }
+        let consumer = KafkaConsumer::new(config, key_deserializer, value_deserializer)?;
+        Ok(Self::from_consumer(consumer))
+    }
+}
+
 impl<Key, Value, Client> KafkaSource<Key, Value, Client>
 where
     Key: Send + 'static,
     Value: Send + 'static,
     Client: Consumer<Key, Value>,
 {
-    pub fn new(consumer: Client) -> Self {
+    fn from_consumer(consumer: Client) -> Self {
         Self { consumer: Some(consumer), buffered: VecDeque::new(), in_flight: 0, dirty: false }
+    }
+
+    /// Subscribe to topics and let Kafka assign partitions to this consumer.
+    pub async fn subscribe_with_topics(&mut self, topics: Vec<String>) -> Result<(), Error> {
+        self.consumer.as_mut().unwrap().subscribe_with_topics(topics).await
     }
 }
 
@@ -104,14 +132,54 @@ impl<Key: Send + 'static, Value: Send + 'static, Client: Consumer<Key, Value>> D
 mod tests {
     use super::*;
     use confluent_kafka::{
-        common::TopicPartition,
+        common::{TopicPartition, serialization::StringDeserializer},
         consumer::{ConsumerRecord, MockConsumer},
     };
+    use std::collections::HashMap;
 
     type TestConsumer = MockConsumer<char, i64>;
 
+    fn new_source(group: Option<&str>, auto_commit: Option<&str>) -> Result<KafkaSource<String, String>, Error> {
+        let mut props =
+            HashMap::from([("bootstrap.servers".to_string(), "127.0.0.1:9092".to_string()), ("group.protocol".to_string(), "consumer".to_string())]);
+        if let Some(group) = group {
+            props.insert("group.id".to_string(), group.to_string());
+        }
+        if let Some(auto_commit) = auto_commit {
+            props.insert("enable.auto.commit".to_string(), auto_commit.to_string());
+        }
+        let config = ConsumerConfig::new(&props).unwrap();
+        KafkaSource::new(config, StringDeserializer::new(), StringDeserializer::new())
+    }
+
+    #[test]
+    fn rejects_explicit_and_default_auto_commit() {
+        for setting in [Some("true"), None] {
+            let error = new_source(Some("orders"), setting).err().unwrap();
+            assert!(error.is_config_error());
+            assert!(error.message().contains("enable.auto.commit=false"));
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_blank_consumer_group() {
+        for group in [None, Some("  ")] {
+            let error = new_source(group, Some("false")).err().unwrap();
+            assert!(error.is_config_error());
+            assert!(error.message().contains("group.id"));
+        }
+    }
+
+    #[tokio::test]
+    async fn creates_and_subscribes_a_manual_commit_consumer() {
+        let mut source = new_source(Some("orders"), Some("false")).unwrap();
+        source.subscribe_with_topics(vec!["orders".to_string()]).await.unwrap();
+        assert!(source.consumer.as_mut().unwrap().subscription().contains("orders"));
+        source.flush().await.unwrap();
+    }
+
     async fn consumer() -> TestConsumer {
-        let mut consumer = MockConsumer::new("earliest").unwrap();
+        let mut consumer = TestConsumer::new("earliest").unwrap();
         let partitions = vec![TopicPartition::new("orders", 0), TopicPartition::new("orders", 1)];
         consumer.update_beginning_offsets(partitions.iter().map(|tp| (tp.clone(), 0)).collect());
         consumer.assign(partitions).await.unwrap();
@@ -127,7 +195,7 @@ mod tests {
         let mut consumer = consumer().await;
         consumer.schedule_nop_poll_task();
         consumer.schedule_poll_task(Box::new(|consumer| add(consumer, 0, 'a', 3)));
-        let mut source = KafkaSource::new(consumer);
+        let mut source = KafkaSource::from_consumer(consumer);
         let mut buffer = vec![('x', 1)];
         tokio::select! {
             biased;
@@ -144,7 +212,7 @@ mod tests {
         let mut consumer = consumer().await;
         // Initialize the mock's positions so even a commit before the first read is observable.
         consumer.poll(Duration::ZERO).await.unwrap();
-        let mut source = KafkaSource::new(consumer);
+        let mut source = KafkaSource::from_consumer(consumer);
         let mut buffer = Vec::new();
         for _ in 0..2 {
             tokio::select! {
@@ -166,7 +234,7 @@ mod tests {
         add(&mut consumer, 0, 'd', 3);
         consumer.set_max_poll_records(3).unwrap();
         let handle = consumer.handle();
-        let mut source = KafkaSource::new(consumer);
+        let mut source = KafkaSource::from_consumer(consumer);
         let mut buffer = Vec::new();
         assert_eq!(source.read_batch(&mut buffer, 1).await.unwrap(), 1);
         source.on_processed(&'a');
@@ -197,7 +265,7 @@ mod tests {
         let mut consumer = consumer().await;
         add(&mut consumer, 0, 'a', 0);
         add(&mut consumer, 0, 'b', 1);
-        let mut source = KafkaSource::new(consumer);
+        let mut source = KafkaSource::from_consumer(consumer);
         source.read_batch(&mut Vec::new(), 1).await.unwrap();
         source.on_processed(&'a');
         // The mock rejects commits after close but permits another close.
@@ -212,14 +280,14 @@ mod tests {
             let mut consumer = consumer().await;
             add(&mut consumer, 0, 'a', 0);
             consumer.add_record(ConsumerRecord::new("orders", 0, 1, key, value)).unwrap();
-            let mut source = KafkaSource::new(consumer);
+            let mut source = KafkaSource::from_consumer(consumer);
             assert!(source.read_batch(&mut buffer, 2).await.unwrap_err().is_serialization_error());
             assert_eq!(buffer, [('x', 3)]);
         }
 
         let mut consumer = consumer().await;
         consumer.set_poll_error(Some(Error::wakeup("poll failed")));
-        let mut source = KafkaSource::new(consumer);
+        let mut source = KafkaSource::from_consumer(consumer);
         assert!(source.read_batch(&mut buffer, 2).await.unwrap_err().is_wakeup_error());
         assert_eq!(buffer, [('x', 3)]);
     }
@@ -228,7 +296,7 @@ mod tests {
     async fn flush_propagates_commit_failure() {
         let mut consumer = consumer().await;
         add(&mut consumer, 0, 'a', 0);
-        let mut source = KafkaSource::new(consumer);
+        let mut source = KafkaSource::from_consumer(consumer);
         source.read_batch(&mut Vec::new(), 1).await.unwrap();
         source.on_processed(&'a');
         source.consumer.as_mut().unwrap().close().await.unwrap();
@@ -239,7 +307,7 @@ mod tests {
     async fn dropping_without_flush_closes_the_consumer() {
         let consumer = consumer().await;
         let handle = consumer.handle();
-        drop(KafkaSource::new(consumer));
+        drop(KafkaSource::from_consumer(consumer));
         tokio::task::yield_now().await;
         assert!(handle.commit_sync().await.unwrap_err().is_local_illegal_state_error());
     }

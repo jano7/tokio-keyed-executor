@@ -35,7 +35,9 @@ Both bounded and unbounded Tokio `mpsc` receivers implement `Source`. You can im
 
 ## Process Kafka records
 
-Enable the `kafka` feature (Rust 1.95 or later) and pass a subscribed or manually assigned `confluent_kafka` consumer to `KeyedExecutor::new(KafkaSource::new(consumer))`. Configure a consumer group and set `enable.auto.commit=false`. The executor uses each record's key and value. A null key or value stops processing with a source error.
+Enable the `kafka` feature (Rust 1.95 or later). Create a `confluent_kafka::consumer::ConsumerConfig` with a nonempty `group.id` and `enable.auto.commit=false`. Call `KafkaSource::new(config, key_deserializer, value_deserializer)?` on a Tokio runtime. The source validates these settings before constructing the consumer. Omitting `enable.auto.commit` enables automatic commits by default for a consumer group, so the constructor rejects it.
+
+Call `source.subscribe_with_topics(topics).await?` before passing the source to `KeyedExecutor::new(source)`. The [simple_oms example](https://github.com/jano7/tokio-keyed-executor/blob/main/examples/simple_oms.rs) shows topic subscription. A null record key or value stops processing with a source error.
 
 Each Kafka poll can supply several executor batches. Tasks for different keys can run concurrently within a poll. Once all records from a nonempty poll finish successfully, `KafkaSource` calls `commit_async()` before polling again. One slow task can delay the next poll across all partitions. Choose `max.poll.records` so the executor can process a full poll within `max.poll.interval.ms`.
 
