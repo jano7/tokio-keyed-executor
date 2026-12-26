@@ -135,10 +135,6 @@ where
     type Error = Error;
 
     async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> Result<usize, Error> {
-        if limit == 0 {
-            return Ok(0);
-        }
-
         loop {
             if self.last_commit.elapsed() >= self.commit_interval {
                 self.commit().await?;
@@ -239,8 +235,6 @@ mod tests {
         consumer.schedule_poll_task(Box::new(|consumer| add(consumer, 0, 3, 'a')));
         let mut source = KafkaSource::new(consumer);
         let mut buffer = vec![('x', 1)];
-        assert_eq!(source.read_batch(&mut buffer, 0).await.unwrap(), 0);
-        assert_eq!(source.consumer().unwrap().last_poll_timeout(), None);
         tokio::select! {
             biased;
             result = source.read_batch(&mut buffer, 2) => panic!("empty poll returned {result:?}"),

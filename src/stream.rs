@@ -26,10 +26,7 @@ where
 {
     type Error = Infallible;
 
-    async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> Result<usize, Self::Error> {
-        if limit == 0 {
-            return Ok(0);
-        }
+    async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, _limit: usize) -> Result<usize, Self::Error> {
         let Some(item) = self.stream.next().await else {
             return Ok(0);
         };
@@ -49,7 +46,6 @@ impl<MappedValue, MapperError> Stream for MappedStream<MappedValue, MapperError>
     type Item = Result<MappedValue, ExecutorError<Infallible, MapperError>>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // Drain buffered successes before reporting the executor's terminal error.
         if let Some(value) = ready!(self.output.poll_recv(cx)) {
             return Poll::Ready(Some(Ok(value)));
         }
@@ -79,7 +75,6 @@ where
         let sender = sender.clone();
         async move {
             let value = future.await?;
-            // Closing the receiver also drops the handle and requests an abort.
             let _ = sender.send(value).await;
             Ok(())
         }

@@ -47,11 +47,11 @@ pub trait Source<Key, Value> {
     type Error: Send + 'static;
 
     /// Append up to `limit` items to `buffer` in the order they appear in the
-    /// source. Preserve existing items and return the number appended.
+    /// source. Preserve existing items in the `buffer` and return the number appended.
     ///
-    /// If `limit` is zero, return `Ok(0)` immediately without consuming input.
-    /// Otherwise, wait for at least one item, an error, or the end of input.
-    /// With a positive limit, `Ok(0)` signals the end of input.
+    /// The executor guarantees that `limit` is at least 1. Wait for at least
+    /// one item, an error, or the end of input. Return `Ok(0)` to signal the
+    /// end of input.
     ///
     /// # Errors
     ///

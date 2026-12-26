@@ -18,9 +18,10 @@ impl Source<char, u8> for RecordingSource {
 
     fn read_batch(&mut self, buffer: &mut Vec<(char, u8)>, limit: usize) -> impl Future<Output = Result<usize, Infallible>> + Send {
         assert!(!self.ended, "read_batch called after end of input");
+        assert!(limit > 0, "read_batch called with a zero limit");
         async move {
             let count = self.input.recv_many(buffer, limit).await;
-            self.ended = count == 0 && limit > 0;
+            self.ended = count == 0;
             Ok(count)
         }
     }
