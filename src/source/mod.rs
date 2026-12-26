@@ -19,7 +19,9 @@ use tokio::sync::mpsc;
 ///
 /// # Examples
 ///
-/// A channel source can delegate reads to [`recv_many`](tokio::sync::mpsc::Receiver::recv_many)
+/// Both bounded and unbounded Tokio `mpsc` receivers of `(Key, Value)` pairs
+/// already implement `Source`. This wrapper shows how a custom source can
+/// delegate reads to [`recv_many`](tokio::sync::mpsc::Receiver::recv_many)
 /// and use the default acknowledgement methods.
 ///
 /// ```
@@ -46,12 +48,13 @@ pub trait Source<Key, Value> {
     /// Use [`std::convert::Infallible`] if both operations always succeed.
     type Error: Send + 'static;
 
-    /// Append up to `limit` items to `buffer` in the order they appear in the
-    /// source. Preserve existing items in the `buffer` and return the number appended.
+    /// Append up to `limit` items to `buffer` in source order, preserving
+    /// existing items. Return the number appended.
     ///
-    /// The executor guarantees that `limit` is at least 1. Wait for at least
-    /// one item, an error, or the end of input. Return `Ok(0)` to signal the
-    /// end of input.
+    /// `limit` must be at least 1. The executor guarantees this.
+    ///
+    /// Wait for at least one item, an error, or the end of input.
+    /// Return `Ok(0)` only at the end of input.
     ///
     /// # Errors
     ///
@@ -60,8 +63,10 @@ pub trait Source<Key, Value> {
     ///
     /// # Cancellation safety
     ///
-    /// If the future is dropped before it completes, leave `buffer` unchanged.
-    /// The next read must resume without losing or duplicating items.
+    /// The executor may drop a pending read whenever a worker finishes an item
+    /// or shutdown begins. Leave `buffer` unchanged and keep the source ready
+    /// for [`Self::on_processed`], another read, or [`Self::flush`].
+    /// Any subsequent read must resume without losing or duplicating items.
     fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> impl Future<Output = Result<usize, Self::Error>> + Send;
 
     /// Record successful processing of the oldest outstanding item for this key.
