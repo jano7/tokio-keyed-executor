@@ -15,7 +15,7 @@ all-features = true
 
 [features]
 kafka = ["dep:confluent-kafka"]
-nats = []
+nats = ["dep:async-nats", "dep:futures-util", "dep:thiserror"]
 stream = ["dep:tokio-stream"]
 
 [[example]]
@@ -23,11 +23,18 @@ name = "simple_oms"
 required-features = ["kafka"]
 
 [dependencies]
+async-nats = { version = "0.53.0", optional = true, default-features = false, features = [
+    "jetstream",
+] }
 confluent-kafka = { version = "1.1.0", optional = true }
+futures-util = { version = "0.3.34", optional = true, default-features = false, features = [
+    "std",
+] }
 hashbrown = { version = "0.17.2", default-features = false, features = [
     "default-hasher",
     "inline-more",
 ] }
+thiserror = { version = "2.0.24", optional = true }
 tokio = { version = "1.55.0", features = ["macros", "rt", "sync", "time"] }
 tokio-stream = { version = "0.1", optional = true }
 tokio-util = "0.7.20"

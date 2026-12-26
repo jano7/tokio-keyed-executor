@@ -43,6 +43,16 @@ Each Kafka poll can supply several executor batches. Tasks for different keys ca
 
 Call `handle.cancel()` and await `handle.join()` to drain tasks and close the consumer. The source calls `commit_sync()` before closing if it delivered the entire poll. If records are still buffered, it skips the final commit so Kafka can redeliver them. This can also replay completed work since the last successful commit.
 
+## Process NATS JetStream messages
+
+Enable the `nats` feature and use an `async-nats` 0.52 [pull consumer](https://docs.nats.io/learn/jetstream/pull-consumers) with `AckPolicy::Explicit`. Pass the consumer and a decoder to `JetStreamSource::new`. For example, `JetStreamSource::new(&consumer, |msg| Ok((msg.subject.to_string(), msg.payload))).await?` groups messages by subject and passes the payload bytes to each task. The decoder can also read headers or deserialize the payload to choose a key.
+
+Pass the source to `KeyedExecutor::new(source)`. The source acknowledges each message after its task succeeds, so other keys can advance while a slow task runs. It waits for JetStream to confirm acknowledgements before reading the next batch and on graceful shutdown. Read, decode and acknowledgement failures stop the executor with `ExecutorError::Source`.
+
+The client can prefetch messages beyond `max_in_flight`. Use the consumer's `max_ack_pending` to bound outstanding deliveries and allow enough `ack_wait` for queuing and processing. JetStream can redeliver unacknowledged messages, including completed work after an abort or failure.
+
+To run the optional integration test, set `NATS_URL` to a JetStream-enabled test server and run `cargo test --features nats --test jetstream -- --ignored`.
+
 ## Map a stream
 
 With the `stream` feature enabled, import `tokio_keyed_executor::KeyedStreamExt` and call `stream.keyed_map(task)` on a stream of `(key, value)` pairs. The task receives `(&key, value)` and returns a future that resolves to `Result<Out, Err>`. The mapped stream yields `Result<Out, ExecutorError<Infallible, Err>>` in order for each key. Results for different keys can interleave.

@@ -5,6 +5,8 @@ pub mod jetstream;
 #[cfg(feature = "kafka")]
 pub mod kafka;
 
+#[cfg(feature = "nats")]
+pub use jetstream::{JetStreamError, JetStreamSource};
 #[cfg(feature = "kafka")]
 pub use kafka::{KafkaSource, KafkaSourceBuilder};
 
