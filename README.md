@@ -45,13 +45,11 @@ Call `handle.cancel()` and await `handle.join()` to drain tasks and close the co
 
 ## Process NATS JetStream messages
 
-Enable the `nats` feature and use an `async-nats` 0.52 [pull consumer](https://docs.nats.io/learn/jetstream/pull-consumers) with `AckPolicy::Explicit`. Pass the consumer and a decoder to `JetStreamSource::new`. For example, `JetStreamSource::new(&consumer, |msg| Ok((msg.subject.to_string(), msg.payload))).await?` groups messages by subject and passes the payload bytes to each task. The decoder can also read headers or deserialize the payload to choose a key.
+Enable the `nats` feature and use an `async-nats` 0.53 [pull consumer](https://docs.nats.io/learn/jetstream/pull-consumers) with `AckPolicy::Explicit`. Pass the consumer and a decoder to `JetStreamSource::new`. For example, `JetStreamSource::new(&consumer, |msg| Ok((msg.subject.to_string(), msg.payload))).await?` groups messages by subject and passes the payload bytes to each task. The decoder can also read headers or deserialize the payload to choose a key.
 
 Pass the source to `KeyedExecutor::new(source)`. The source acknowledges each message after its task succeeds, so other keys can advance while a slow task runs. It waits for JetStream to confirm acknowledgements before reading the next batch and on graceful shutdown. Read, decode and acknowledgement failures stop the executor with `ExecutorError::Source`.
 
 The client can prefetch messages beyond `max_in_flight`. Use the consumer's `max_ack_pending` to bound outstanding deliveries and allow enough `ack_wait` for queuing and processing. JetStream can redeliver unacknowledged messages, including completed work after an abort or failure.
-
-To run the optional integration test, set `NATS_URL` to a JetStream-enabled test server and run `cargo test --features nats --test jetstream -- --ignored`.
 
 ## Map a stream
 
@@ -76,7 +74,7 @@ Calling `handle.abort()`, dropping the handle, or dropping the mapped stream req
 
 ## Run the `simple_oms` example
 
-`simple_oms` publishes order events to Kafka and uses the keyed executor to process each order's events in sequence. The example uses Testcontainers to start a Kafka broker, so it requires a running Docker-compatible daemon accessible to your user. This requirement applies only to running the example.
+`simple_oms` publishes order events to Kafka and uses the keyed executor to process each order's events in sequence. The example uses Testcontainers to start a Kafka broker, so it requires a running Docker-compatible daemon accessible to your user.
 
 From the repository root, run:
 

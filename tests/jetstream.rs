@@ -6,17 +6,25 @@ use async_nats::jetstream::{
     stream::{Config, StorageType},
 };
 use std::time::Duration;
+use testcontainers_modules::{
+    nats::{Nats, NatsServerCmd},
+    testcontainers::{ImageExt, runners::AsyncRunner},
+};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_keyed_executor::{ExecutorError, JetStreamError, JetStreamSource, KeyedExecutor};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
-#[ignore = "requires NATS_URL pointing to a JetStream-enabled test server"]
 async fn jetstream_tracks_individual_completions_and_leaves_failures_unacknowledged() -> Result<(), async_nats::Error> {
-    let client = async_nats::connect(std::env::var("NATS_URL")?).await?;
-    let name = client.new_inbox().replace('.', "_");
+    const STREAM: &str = "EVENTS";
+
+    let cmd = NatsServerCmd::default().with_jetstream();
+    let nats = Nats::default().with_tag("2.14.2-alpine").with_cmd(&cmd).start().await?;
+    let host = nats.get_host().await?;
+    let port = nats.get_host_port_ipv4(4222).await?;
+    let client = async_nats::connect(format!("{host}:{port}")).await?;
     let js = jetstream::new(client);
-    let stream = js.create_stream(Config { name: name.clone(), storage: StorageType::Memory, ..Default::default() }).await?;
+    let stream = js.create_stream(Config { name: STREAM.into(), storage: StorageType::Memory, ..Default::default() }).await?;
 
     for ack_policy in [AckPolicy::None, AckPolicy::All] {
         let consumer = stream.create_consumer(pull::Config { ack_policy, ..Default::default() }).await?;
@@ -26,7 +34,7 @@ async fn jetstream_tracks_individual_completions_and_leaves_failures_unacknowled
 
     let consumer = stream.create_consumer(pull::Config { max_ack_pending: 2, ..Default::default() }).await?;
     for event in ["a1", "b2", "b3"] {
-        js.publish(name.clone(), event.into()).await?.await?;
+        js.publish(STREAM, event.into()).await?.await?;
     }
 
     let source = JetStreamSource::new(&consumer, |msg| Ok((msg.payload[0], msg.payload[1]))).await?;
@@ -62,11 +70,12 @@ async fn jetstream_tracks_individual_completions_and_leaves_failures_unacknowled
     assert_eq!(info.ack_floor.stream_sequence, 3);
     assert_eq!(info.num_ack_pending, 0);
 
-    js.publish(name.clone(), "fail".into()).await?.await?;
+    js.publish(STREAM, "fail".into()).await?.await?;
     let source = JetStreamSource::new(&consumer, |msg| Ok(((), msg.payload))).await?;
     let mut handle = KeyedExecutor::new(source).spawn(|_, _| async { Err("task failed") });
     assert!(matches!(timeout(Duration::from_secs(5), handle.join()).await?, Some(Err(ExecutorError::Task("task failed")))));
     assert_eq!(consumer.get_info().await?.num_ack_pending, 1);
-    js.delete_stream(name).await?;
+
+    nats.stop().await?;
     Ok(())
 }
