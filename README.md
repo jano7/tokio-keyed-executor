@@ -35,7 +35,7 @@ Both bounded and unbounded Tokio `mpsc` receivers implement `Source`. You can im
 
 ## Process Kafka records
 
-Enable the `kafka` feature (Rust 1.95 or later). Create a `confluent_kafka::consumer::ConsumerConfig` with a nonempty `group.id` and `enable.auto.commit=false`. Omitting `enable.auto.commit` enables automatic commits by default for a consumer group, so the constructor rejects it.
+Enable the `kafka` feature. Create a `confluent_kafka::consumer::ConsumerConfig` with a nonempty `group.id` and `enable.auto.commit=false`. Omitting `enable.auto.commit` enables automatic commits by default for a consumer group, so the constructor rejects it.
 
 On a Tokio runtime, `KafkaSource::builder(config, key_deserializer, value_deserializer)?` validates the settings and returns a builder. Calling `builder.subscribe_with_topics(topics).await?` consumes the builder and returns a `KafkaSource` once the consumer subscribes to at least one topic. Pass that source to `KeyedExecutor::new(source)` as shown in the [simple_oms example](https://github.com/jano7/tokio-keyed-executor/blob/main/examples/simple_oms.rs). A null record key or value stops processing with a source error.
 

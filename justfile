@@ -3,19 +3,18 @@ default:
 
 build:
     cargo fmt --all
-    export RUST_BACKTRACE=full && cargo test
-    export RUST_BACKTRACE=full && cargo test --all-features
+    cargo test --all-features
     cargo clippy --all-targets --all-features
-    cargo build
+    cargo build --all-features
 
 run-example:
     cargo run --features kafka --example simple_oms
 
-doc:
+generate-docs:
     cargo doc --no-deps --all-features
 
 verify-publish: build
-    cargo +1.88.0 build
+    cargo +1.95.0 build --all-features
     cargo package --list
     cargo publish --dry-run
 

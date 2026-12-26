@@ -6,7 +6,7 @@ description = "Key Sequential Executor for Tokio"
 license = "MIT"
 repository = "https://github.com/jano7/tokio-keyed-executor"
 readme = "README.md"
-rust-version = "1.88"
+rust-version = "1.95"
 keywords = ["key", "sequential", "executor", "tokio"]
 categories = ["asynchronous", "concurrency"]
 
@@ -14,8 +14,8 @@ categories = ["asynchronous", "concurrency"]
 all-features = true
 
 [features]
-jetstream = []
 kafka = ["dep:confluent-kafka"]
+nats = []
 stream = ["dep:tokio-stream"]
 
 [[example]]

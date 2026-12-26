@@ -1,6 +1,6 @@
 //! Batched input and per-key acknowledgements for keyed tasks.
 
-#[cfg(feature = "jetstream")]
+#[cfg(feature = "nats")]
 pub mod jetstream;
 #[cfg(feature = "kafka")]
 pub mod kafka;
