@@ -10,13 +10,13 @@ use confluent_kafka::{
 };
 use kafka_source::KafkaSource;
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, collections::HashMap, error::Error, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, error::Error, sync::Arc, time::Duration};
 use testcontainers_modules::{
     kafka::apache::{KAFKA_PORT, Kafka},
     testcontainers::{ImageExt, runners::AsyncRunner},
 };
-use tokio::{signal, sync::RwLock};
-use tokio_keyed_executor::KeyedExecutor;
+use tokio::{signal, sync::RwLock, time::sleep};
+use tokio_keyed_executor::{ExecutorHandle, KeyedExecutor};
 
 type OrderId = u32;
 type Quantity = i32;
@@ -136,11 +136,20 @@ impl OrderStore {
 }
 
 const TOPIC: &str = "order-event";
+const BACKOFF_TIMEOUT: Duration = Duration::from_secs(10);
 
-async fn publish_events(bootstrap_servers: &str, events: &[OrderEvent]) -> Result<(), Box<dyn Error>> {
+static ORDER_EVENTS: [OrderEvent; 5] = [
+    OrderEvent::OrderAccepted { order_id: 1, event_sequence: 1, quantity: 100 },
+    OrderEvent::OrderAccepted { order_id: 2, event_sequence: 2, quantity: 50 },
+    OrderEvent::OrderAmended { order_id: 1, event_sequence: 3, new_quantity: 80 },
+    OrderEvent::OrderCanceled { order_id: 2, event_sequence: 4 },
+    OrderEvent::OrderExecuted { order_id: 1, event_sequence: 5, fill_quantity: 80, price: 12.50 },
+];
+
+async fn publish_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
     let props = HashMap::from([("bootstrap.servers".to_string(), bootstrap_servers.to_string())]);
     let producer = KafkaProducer::<String, OrderEvent>::new(ProducerConfig::new(&props)?, StringSerializer::new(), OrderEventSerializer)?;
-    for event in events {
+    for event in &ORDER_EVENTS {
         let record = ProducerRecord::with_key(TOPIC.to_string(), Some(event.order_id().to_string()), Some(event.clone()));
         producer.send(record).await?.get().await?;
     }
@@ -148,7 +157,7 @@ async fn publish_events(bootstrap_servers: &str, events: &[OrderEvent]) -> Resul
     Ok(())
 }
 
-async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
+async fn setup_executor(bootstrap_servers: &str, order_store: Arc<OrderStore>) -> Result<ExecutorHandle<KafkaError, Err>, Box<dyn Error>> {
     let props = HashMap::from([
         ("bootstrap.servers".to_string(), bootstrap_servers.to_string()),
         ("group.id".to_string(), "oms".to_string()),
@@ -159,10 +168,7 @@ async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
     let config = ConsumerConfig::new(&props)?;
     let builder = KafkaSource::builder(config, StringDeserializer::new(), OrderEventDeserializer)?;
     let source = builder.subscribe_with_topics(vec![TOPIC.to_string()]).await?;
-
-    let order_store = Arc::new(OrderStore::default());
-
-    let mut handle = KeyedExecutor::new(source).spawn(move |_, event: OrderEvent| {
+    let handle = KeyedExecutor::new(source).spawn(move |_, event: OrderEvent| {
         println!("{event:?}");
         let order_store = order_store.clone();
         async move {
@@ -172,42 +178,46 @@ async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
             order_store.save(order).await
         }
     });
+    Ok(handle)
+}
 
-    let recovery = false;
-
-    let result = tokio::select! {
-        result = handle.join(), if !recovery => result, // TODO retry on error
-        signal = shutdown_signal() => {
-            signal?;
-            println!("shutdown requested");
-            handle.cancel();
-            handle.join().await
-        }
-    };
-    result.ok_or("executor closed")?.map_err(|err| format!("executor failed: {err:?}").into())
+async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
+    let order_store = Arc::new(OrderStore::default());
+    let mut handle = setup_executor(bootstrap_servers, order_store.clone()).await?;
+    let mut recovery = false;
+    loop {
+        tokio::select! {
+            _ = sleep(BACKOFF_TIMEOUT), if recovery => {
+                handle = setup_executor(bootstrap_servers, order_store.clone()).await?;
+                recovery = false;
+            },
+            result = handle.join(), if !recovery => match result {
+                Some(Ok(_)) => {
+                    println!("application stopped");
+                    return Ok(());
+                },
+                Some(Err(err)) => {
+                    println!("executor failed with {err:?}");
+                    println!("retrying in {BACKOFF_TIMEOUT:?}");
+                    recovery = true;
+                }
+                None => unreachable!("executor closed"),
+            },
+            signal = shutdown_signal() => {
+                signal?;
+                println!("shutdown requested");
+                handle.cancel();
+            }
+        };
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let kafka = Kafka::default().with_tag("4.0.1").start().await?;
     let bootstrap_servers = format!("{}:{}", kafka.get_host().await?, kafka.get_host_port_ipv4(KAFKA_PORT).await?);
-
-    let events = [
-        OrderEvent::OrderAccepted { order_id: 1, event_sequence: 1, quantity: 100 },
-        OrderEvent::OrderAccepted { order_id: 2, event_sequence: 2, quantity: 50 },
-        OrderEvent::OrderAmended { order_id: 1, event_sequence: 3, new_quantity: 80 },
-        OrderEvent::OrderCanceled { order_id: 2, event_sequence: 4 },
-        OrderEvent::OrderExecuted { order_id: 1, event_sequence: 5, fill_quantity: 80, price: 12.50 },
-    ];
-    publish_events(&bootstrap_servers, &events).await?;
-
-    let result = process_events(&bootstrap_servers).await;
-    match result {
-        Ok(_) => println!("shutdown completed successfully"),
-        Result::Err(ref err) => println!("shutdown ended with error: {err}"),
-    }
-
-    result
+    publish_events(&bootstrap_servers).await?;
+    process_events(&bootstrap_servers).await
 }
 
 async fn shutdown_signal() -> Result<(), Box<dyn Error>> {
