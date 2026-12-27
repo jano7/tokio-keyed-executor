@@ -170,8 +170,10 @@ async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
         }
     });
 
+    let recovery = false;
+
     let result = tokio::select! {
-        result = handle.join() => result, // TODO retry on error
+        result = handle.join(), if !recovery => result, // TODO retry on error
         signal = shutdown_signal() => {
             signal?;
             println!("shutdown requested");

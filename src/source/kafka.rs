@@ -5,8 +5,8 @@ use confluent_kafka::{
     common::{Error, serialization::Deserializer},
     consumer::{Consumer, ConsumerConfig, KafkaConsumer},
 };
-use std::{collections::VecDeque, time::Duration};
-use tokio::runtime::Handle;
+use std::{collections::VecDeque, future::pending, time::Duration};
+use tokio::{runtime::Handle, task::yield_now};
 
 const POLL_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -111,25 +111,27 @@ where
     type Error = Error;
 
     async fn read_batch(&mut self, buffer: &mut Vec<(Key, Value)>, limit: usize) -> Result<usize, Error> {
-        let consumer = self.consumer.as_mut().unwrap();
-        while self.buffered.is_empty() {
+        if self.buffered.is_empty() {
             if self.in_flight > 0 {
-                // The executor cancels this read and retries after each completion.
-                return std::future::pending().await;
+                return pending().await;
             }
+            let consumer = self.consumer.as_mut().unwrap();
             if self.dirty {
                 consumer.commit_async().await?;
                 self.dirty = false;
             }
-            let records = consumer.poll(POLL_TIMEOUT).await?;
+            let records = loop {
+                let records = consumer.poll(POLL_TIMEOUT).await?;
+                if !records.is_empty() {
+                    break records;
+                }
+                yield_now().await;
+            };
             for record in &records {
                 let (Some(key), Some(value)) = (record.key(), record.value()) else {
                     return Err(Error::serialization(format!("null key or value in {}-{}", record.topic(), record.partition())));
                 };
                 self.buffered.push_back((key.clone(), value.clone()));
-            }
-            if self.buffered.is_empty() {
-                tokio::task::yield_now().await;
             }
         }
         let count = limit.min(self.buffered.len());
@@ -237,7 +239,8 @@ mod tests {
     #[tokio::test]
     async fn cancelled_empty_poll_resumes_and_preserves_the_buffer() {
         let mut consumer = consumer().await;
-        consumer.schedule_nop_poll_task();
+        consumer.schedule_nop_poll_task(); // The first read is cancelled here.
+        consumer.schedule_nop_poll_task(); // The resumed read must retry this poll.
         consumer.schedule_poll_task(Box::new(|consumer| add(consumer, 0, 'a', 3)));
         let mut source = KafkaSource::from_consumer(consumer);
         let mut buffer = vec![('x', 1)];
