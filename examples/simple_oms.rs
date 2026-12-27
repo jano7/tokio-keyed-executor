@@ -1,3 +1,5 @@
+mod kafka_source;
+
 use confluent_kafka::{
     common::{
         Error as KafkaError,
@@ -6,6 +8,7 @@ use confluent_kafka::{
     consumer::ConsumerConfig,
     producer::{KafkaProducer, Producer, ProducerConfig, ProducerRecord},
 };
+use kafka_source::KafkaSource;
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::HashMap, error::Error, sync::Arc};
 use testcontainers_modules::{
@@ -13,7 +16,7 @@ use testcontainers_modules::{
     testcontainers::{ImageExt, runners::AsyncRunner},
 };
 use tokio::{signal, sync::RwLock};
-use tokio_keyed_executor::{KafkaSource, KeyedExecutor};
+use tokio_keyed_executor::KeyedExecutor;
 
 type OrderId = u32;
 type Quantity = i32;

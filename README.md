@@ -33,24 +33,6 @@ async fn main() {
 
 Both bounded and unbounded Tokio `mpsc` receivers implement `Source`. You can implement `Source` for other inputs.
 
-## Process Kafka records
-
-Enable the `kafka` feature. Create a `confluent_kafka::consumer::ConsumerConfig` with a nonempty `group.id` and `enable.auto.commit=false`. Omitting `enable.auto.commit` enables automatic commits by default for a consumer group, so the constructor rejects it.
-
-On a Tokio runtime, `KafkaSource::builder(config, key_deserializer, value_deserializer)?` validates the settings and returns a builder. Calling `builder.subscribe_with_topics(topics).await?` consumes the builder and returns a `KafkaSource` once the consumer subscribes to at least one topic. Pass that source to `KeyedExecutor::new(source)` as shown in the [simple_oms example](https://github.com/jano7/tokio-keyed-executor/blob/main/examples/simple_oms.rs). A null record key or value stops processing with a source error.
-
-Each Kafka poll can supply several executor batches. Tasks for different keys can run concurrently within a poll. Once all records from a nonempty poll finish successfully, `KafkaSource` calls `commit_async()` before polling again. One slow task can delay the next poll across all partitions. Choose `max.poll.records` so the executor can process a full poll within `max.poll.interval.ms`.
-
-Call `handle.cancel()` and await `handle.join()` to drain tasks and close the consumer. The source calls `commit_sync()` before closing if it delivered the entire poll. If records are still buffered, it skips the final commit so Kafka can redeliver them. This can also replay completed work since the last successful commit.
-
-## Process NATS JetStream messages
-
-Enable the `nats` feature and use an `async-nats` 0.53 [pull consumer](https://docs.nats.io/learn/jetstream/pull-consumers) with `AckPolicy::Explicit`. Pass the consumer and a decoder to `JetStreamSource::new`. For example, `JetStreamSource::new(&consumer, |msg| Ok((msg.subject.to_string(), msg.payload))).await?` groups messages by subject and passes the payload bytes to each task. The decoder can also read headers or deserialize the payload to choose a key.
-
-Pass the source to `KeyedExecutor::new(source)`. The source acknowledges each message after its task succeeds, so other keys can advance while a slow task runs. It waits for JetStream to confirm acknowledgements before reading the next batch and on graceful shutdown. Read, decode and acknowledgement failures stop the executor with `ExecutorError::Source`.
-
-The client can prefetch messages beyond `max_in_flight`. Use the consumer's `max_ack_pending` to bound outstanding deliveries and allow enough `ack_wait` for queuing and processing. JetStream can redeliver unacknowledged messages, including completed work after an abort or failure.
-
 ## Map a stream
 
 With the `stream` feature enabled, import `tokio_keyed_executor::KeyedStreamExt` and call `stream.keyed_map(task)` on a stream of `(key, value)` pairs. The task receives `(&key, value)` and returns a future that resolves to `Result<Out, Err>`. The mapped stream yields `Result<Out, ExecutorError<Infallible, Err>>` in order for each key. Results for different keys can interleave.
@@ -72,17 +54,23 @@ To drain work, end the input and await `handle.join()` or read the mapped stream
 
 Calling `handle.abort()`, dropping the handle, or dropping the mapped stream requests an abort. An abort can interrupt both draining and flushing, even after `handle.cancel()`. The executor skips the flush if it hasn't started and drops an in-progress flush without retrying. Some acknowledgements may already have been persisted.
 
-## Run the `simple_oms` example
+## Run the broker examples
 
-`simple_oms` publishes order events to Kafka and uses the keyed executor to process each order's events in sequence. The example uses Testcontainers to start a Kafka broker, so it requires a running Docker-compatible daemon accessible to your user.
+The examples use Testcontainers to start a temporary broker, so they also require a running Docker-compatible daemon.
 
-From the repository root, run:
+From the repository root, run any of the following commands.
 
 ```sh
-cargo run --features kafka --example simple_oms
+cargo run --example jetstream
+cargo run --example kafka
+cargo run --example simple_oms
 ```
 
-Press Ctrl+C to drain the executor and close the Kafka consumer.
+The first two examples publish three readings, print them in order for each meter, then drain the executor and exit. The output for different meters can interleave.
+
+- [JetStream](https://github.com/jano7/tokio-keyed-executor/blob/main/examples/jetstream.rs) uses the NATS subject as the key. Its [pull consumer](https://github.com/jano7/tokio-keyed-executor/blob/main/examples/jetstream_source/mod.rs) uses `AckPolicy::Explicit` to acknowledge each message after its task succeeds.
+- [Kafka](https://github.com/jano7/tokio-keyed-executor/blob/main/examples/kafka.rs) uses the record key as the meter ID. Its [source](https://github.com/jano7/tokio-keyed-executor/blob/main/examples/kafka_source/mod.rs) disables automatic commits and commits offsets only after all records from a poll finish successfully.
+- [Simple OMS](https://github.com/jano7/tokio-keyed-executor/blob/main/examples/simple_oms.rs) reuses the Kafka source to process order events in sequence for each order. Press Ctrl+C to drain the executor and close the Kafka consumer.
 
 If startup fails with `SocketNotFoundError("/var/run/docker.sock")`, check that the daemon is running. If it uses a different socket, set `DOCKER_HOST` to that socket's `unix://` URI before running the example.
 

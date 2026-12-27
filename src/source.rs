@@ -1,15 +1,5 @@
 //! Batched input and per-key acknowledgements for keyed tasks.
 
-#[cfg(feature = "nats")]
-pub mod jetstream;
-#[cfg(feature = "kafka")]
-pub mod kafka;
-
-#[cfg(feature = "nats")]
-pub use jetstream::{JetStreamError, JetStreamSource};
-#[cfg(feature = "kafka")]
-pub use kafka::{KafkaSource, KafkaSourceBuilder};
-
 use std::convert::Infallible;
 use tokio::sync::mpsc;
 
