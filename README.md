@@ -56,9 +56,9 @@ Calling `handle.abort()`, dropping the handle, or dropping the mapped stream req
 
 ## Run the broker examples
 
-The examples use Testcontainers to start a temporary broker, so they also require a running Docker-compatible daemon.
+The crate includes three examples in `examples/`. They use Testcontainers to start a temporary broker and require a running Docker-compatible daemon.
 
-From the repository root, run any of the following commands.
+From the crate root, run any of the following commands.
 
 ```sh
 cargo run --example jetstream
@@ -68,9 +68,9 @@ cargo run --example simple_oms
 
 The first two examples publish three readings, print them in order for each meter, then drain the executor and exit. The output for different meters can interleave.
 
-- [JetStream](https://github.com/jano7/tokio-keyed-executor/blob/main/examples/jetstream.rs) uses the NATS subject as the key. Its [pull consumer](https://github.com/jano7/tokio-keyed-executor/blob/main/examples/jetstream_source/mod.rs) uses `AckPolicy::Explicit` to acknowledge each message after its task succeeds.
-- [Kafka](https://github.com/jano7/tokio-keyed-executor/blob/main/examples/kafka.rs) uses the record key as the meter ID. Its [source](https://github.com/jano7/tokio-keyed-executor/blob/main/examples/kafka_source/mod.rs) disables automatic commits and commits offsets only after all records from a poll finish successfully.
-- [Simple OMS](https://github.com/jano7/tokio-keyed-executor/blob/main/examples/simple_oms.rs) reuses the Kafka source to process order events in sequence for each order. Press Ctrl+C to drain the executor and close the Kafka consumer.
+- [JetStream][jetstream-example] uses the NATS subject as the key. Its [pull consumer][jetstream-source] uses `AckPolicy::Explicit` to acknowledge each message after its task succeeds.
+- [Kafka][kafka-example] uses the record key as the meter ID. Its [source][kafka-source] disables automatic commits and commits offsets only after all records from a poll finish successfully.
+- [Simple OMS][simple-oms-example] reuses the [Kafka source][kafka-source] to process order events in sequence for each order. Press Ctrl+C to drain the executor and close the Kafka consumer.
 
 If startup fails with `SocketNotFoundError("/var/run/docker.sock")`, check that the daemon is running. If it uses a different socket, set `DOCKER_HOST` to that socket's `unix://` URI before running the example.
 
@@ -78,4 +78,9 @@ If startup fails with `SocketNotFoundError("/var/run/docker.sock")`, check that 
 
 [MIT License][license-file]
 
+[jetstream-example]: ./examples/jetstream.rs
+[jetstream-source]: ./examples/jetstream_source/mod.rs
+[kafka-example]: ./examples/kafka.rs
+[kafka-source]: ./examples/kafka_source/mod.rs
+[simple-oms-example]: ./examples/simple_oms.rs
 [license-file]: ./LICENSE

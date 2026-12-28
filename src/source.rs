@@ -11,6 +11,10 @@ use tokio::sync::mpsc;
 ///
 /// # Examples
 ///
+/// See the [JetStream source](crate::examples#jetstream-source) for per-message
+/// acknowledgements and the [Kafka source](crate::examples#kafka-source) for
+/// committing offsets after a batch succeeds.
+///
 /// Both bounded and unbounded Tokio `mpsc` receivers of `(Key, Value)` pairs
 /// already implement `Source`. This wrapper shows how a custom source can
 /// delegate reads to [`recv_many`](tokio::sync::mpsc::Receiver::recv_many)
