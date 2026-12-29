@@ -157,7 +157,7 @@ async fn publish_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn setup_executor(bootstrap_servers: &str, order_store: Arc<OrderStore>) -> Result<ExecutorHandle<KafkaError, Err>, Box<dyn Error>> {
+async fn setup_source(bootstrap_servers: &str) -> Result<KafkaSource<String, OrderEvent>, KafkaError> {
     let props = HashMap::from([
         ("bootstrap.servers".to_string(), bootstrap_servers.to_string()),
         ("group.id".to_string(), "oms".to_string()),
@@ -167,18 +167,20 @@ async fn setup_executor(bootstrap_servers: &str, order_store: Arc<OrderStore>) -
     ]);
     let config = ConsumerConfig::new(&props)?;
     let builder = KafkaSource::builder(config, StringDeserializer::new(), OrderEventDeserializer)?;
-    let source = builder.subscribe_with_topics(vec![TOPIC.to_string()]).await?;
-    let handle = KeyedExecutor::new(source).spawn(move |_, event: OrderEvent| {
-        println!("{event:?}");
-        let order_store = order_store.clone();
-        async move {
-            let order = order_store.load(&event.order_id()).await?;
-            let order = apply_event(order, event)?;
-            println!("{order:?}");
-            order_store.save(order).await
-        }
-    });
-    Ok(handle)
+    builder.subscribe_with_topics(vec![TOPIC.to_string()]).await
+}
+
+async fn process_event(order_store: Arc<OrderStore>, event: OrderEvent) -> Result<(), Err> {
+    println!("{event:?}");
+    let order = order_store.load(&event.order_id()).await?;
+    let order = apply_event(order, event)?;
+    println!("{order:?}");
+    order_store.save(order).await
+}
+
+async fn setup_executor(bootstrap_servers: &str, order_store: Arc<OrderStore>) -> Result<ExecutorHandle<KafkaError, Err>, Box<dyn Error>> {
+    let source = setup_source(bootstrap_servers).await?;
+    Ok(KeyedExecutor::new(source).spawn(move |_, event| process_event(order_store.clone(), event)))
 }
 
 async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
