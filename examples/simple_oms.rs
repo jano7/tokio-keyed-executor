@@ -15,8 +15,12 @@ use testcontainers_modules::{
     kafka::apache::{KAFKA_PORT, Kafka},
     testcontainers::{ImageExt, runners::AsyncRunner},
 };
-use tokio::{signal, sync::RwLock, time::sleep};
-use tokio_keyed_executor::KeyedExecutor;
+use tokio::{
+    signal,
+    sync::RwLock,
+    time::{sleep, timeout},
+};
+use tokio_keyed_executor::{ExecutorHandle, KeyedExecutor};
 
 type OrderId = u32;
 type Quantity = i32;
@@ -88,10 +92,9 @@ pub struct Order {
 
 pub fn next_order_state(order: Option<Order>, event: OrderEvent) -> Result<Order, Err> {
     match (order, event) {
-        (Some(order), event) if order.event_sequence >= event.event_sequence() => {
-            Err(format!("event {} already processed for order {}", event.event_sequence(), order.order_id))
-        }
         (Some(order), event) if order.order_id != event.order_id() => Err(format!("order {} but event for order {}", order.order_id, event.order_id())),
+        // Kafka can replay an uncommitted batch after some updates have already been saved.
+        (Some(order), event) if order.event_sequence >= event.event_sequence() => Ok(order),
         (None, OrderEvent::OrderAccepted { order_id, quantity, event_sequence }) => {
             Ok(Order { order_id, status: OrderStatus::Working, quantity, filled_quantity: 0, avg_price: 0.0, event_sequence })
         }
@@ -152,6 +155,7 @@ impl SimpleOms {
 
 const TOPIC: &str = "order-event";
 const BACKOFF_TIMEOUT: Duration = Duration::from_secs(10);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 static ORDER_EVENTS: [OrderEvent; 5] = [
     OrderEvent::OrderAccepted { order_id: 1, event_sequence: 1, quantity: 100 },
@@ -191,35 +195,51 @@ async fn consume_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
         let oms = oms.clone();
         async move { oms.update_order(event).await }
     };
-    let source = setup_source(bootstrap_servers).await?;
-    let mut executor = KeyedExecutor::new(source).spawn(handle_event.clone());
-    let mut recovery = false;
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
     loop {
-        tokio::select! {
-            _ = sleep(BACKOFF_TIMEOUT), if recovery => {
-                let source = setup_source(bootstrap_servers).await?;
-                executor = KeyedExecutor::new(source).spawn(handle_event.clone());
-                recovery = false;
-            },
-            result = executor.join(), if !recovery => match result {
-                Some(Ok(_)) => {
-                    println!("application stopped");
-                    return Ok(());
-                },
-                Some(Err(err)) => {
-                    println!("executor failed with {err:?}");
-                    println!("retrying in {BACKOFF_TIMEOUT:?}");
-                    recovery = true;
-                }
-                None => unreachable!("executor closed"),
-            },
-            signal = shutdown_signal() => {
-                signal?;
-                println!("shutdown requested");
-                executor.cancel();
-            }
+        let source = tokio::select! {
+            biased;
+            signal = &mut shutdown => return signal,
+            result = setup_source(bootstrap_servers) => result,
         };
+        match source {
+            Err(err) => eprintln!("Kafka setup failed: {err}"),
+            Ok(source) => {
+                let mut executor = KeyedExecutor::new(source).spawn(handle_event.clone());
+                let result = tokio::select! {
+                    biased;
+                    signal = &mut shutdown => {
+                        stop_executor(executor).await?;
+                        return signal;
+                    }
+                    result = executor.join() => result.ok_or("executor closed")?,
+                };
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(err) => eprintln!("executor failed: {err:?}"),
+                }
+            }
+        }
+        eprintln!("retrying in {BACKOFF_TIMEOUT:?}");
+        tokio::select! {
+            signal = &mut shutdown => return signal,
+            _ = sleep(BACKOFF_TIMEOUT) => {}
+        }
     }
+}
+
+async fn stop_executor(mut executor: ExecutorHandle<KafkaError, Err>) -> Result<(), Box<dyn Error>> {
+    executor.cancel();
+    let result = match timeout(SHUTDOWN_TIMEOUT, executor.join()).await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("shutdown timed out after {SHUTDOWN_TIMEOUT:?}, aborting executor");
+            executor.abort();
+            executor.join().await
+        }
+    };
+    result.ok_or("executor closed")?.map_err(|err| format!("executor failed during shutdown: {err:?}").into())
 }
 
 #[tokio::main]
@@ -231,19 +251,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 async fn shutdown_signal() -> Result<(), Box<dyn Error>> {
-    let ctrl_c = async { signal::ctrl_c().await.map_err(|_| "failed to install Ctrl+C handler".into()) };
-
     #[cfg(unix)]
-    let terminate = async {
-        signal::unix::signal(signal::unix::SignalKind::terminate()).map_err(|_| "failed to install termination signal handler")?.recv().await;
-        Ok(())
-    };
+    {
+        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = signal::ctrl_c() => result?,
+            _ = terminate.recv() => {}
+        }
+    }
 
     #[cfg(not(unix))]
-    let terminate = std::future::pending::<Result<(), String>>();
+    signal::ctrl_c().await?;
 
-    tokio::select! {
-        result = ctrl_c => result,
-        result = terminate => result,
-    }
+    Ok(())
 }
