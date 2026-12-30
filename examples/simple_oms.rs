@@ -16,7 +16,7 @@ use testcontainers_modules::{
     testcontainers::{ImageExt, runners::AsyncRunner},
 };
 use tokio::{signal, sync::RwLock, time::sleep};
-use tokio_keyed_executor::{ExecutorHandle, KeyedExecutor};
+use tokio_keyed_executor::KeyedExecutor;
 
 type OrderId = u32;
 type Quantity = i32;
@@ -135,6 +135,21 @@ impl OrderStore {
     }
 }
 
+#[derive(Default)]
+pub struct SimpleOms {
+    order_store: OrderStore,
+}
+
+impl SimpleOms {
+    pub async fn process_event(&self, event: OrderEvent) -> Result<(), Err> {
+        println!("{event:?}");
+        let order = self.order_store.load(&event.order_id()).await?;
+        let order = apply_event(order, event)?;
+        println!("{order:?}");
+        self.order_store.save(order).await
+    }
+}
+
 const TOPIC: &str = "order-event";
 const BACKOFF_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -170,27 +185,24 @@ async fn setup_source(bootstrap_servers: &str) -> Result<KafkaSource<String, Ord
     builder.subscribe_with_topics(vec![TOPIC.to_string()]).await
 }
 
-async fn process_event(order_store: Arc<OrderStore>, event: OrderEvent) -> Result<(), Err> {
-    println!("{event:?}");
-    let order = order_store.load(&event.order_id()).await?;
-    let order = apply_event(order, event)?;
-    println!("{order:?}");
-    order_store.save(order).await
-}
-
-async fn setup_executor(bootstrap_servers: &str, order_store: Arc<OrderStore>) -> Result<ExecutorHandle<KafkaError, Err>, Box<dyn Error>> {
-    let source = setup_source(bootstrap_servers).await?;
-    Ok(KeyedExecutor::new(source).spawn(move |_, event| process_event(order_store.clone(), event)))
-}
-
 async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
-    let order_store = Arc::new(OrderStore::default());
-    let mut handle = setup_executor(bootstrap_servers, order_store.clone()).await?;
+    let simple_oms = Arc::new(SimpleOms::default());
+    let source = setup_source(bootstrap_servers).await?;
+    let oms = simple_oms.clone();
+    let mut handle = KeyedExecutor::new(source).spawn(move |_, event| {
+        let oms = oms.clone();
+        async move { oms.process_event(event).await }
+    });
     let mut recovery = false;
     loop {
         tokio::select! {
             _ = sleep(BACKOFF_TIMEOUT), if recovery => {
-                handle = setup_executor(bootstrap_servers, order_store.clone()).await?;
+                let source = setup_source(bootstrap_servers).await?;
+                let oms = simple_oms.clone();
+                handle = KeyedExecutor::new(source).spawn(move |_, event| {
+                    let oms = oms.clone();
+                    async move { oms.process_event(event).await }
+                });
                 recovery = false;
             },
             result = handle.join(), if !recovery => match result {
