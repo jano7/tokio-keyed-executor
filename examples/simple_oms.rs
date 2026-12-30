@@ -86,7 +86,7 @@ pub struct Order {
     pub event_sequence: u64,
 }
 
-pub fn apply_event(order: Option<Order>, event: OrderEvent) -> Result<Order, Err> {
+pub fn next_order_state(order: Option<Order>, event: OrderEvent) -> Result<Order, Err> {
     match (order, event) {
         (Some(order), event) if order.event_sequence >= event.event_sequence() => {
             Err(format!("event {} already processed for order {}", event.event_sequence(), order.order_id))
@@ -141,12 +141,12 @@ pub struct SimpleOms {
 }
 
 impl SimpleOms {
-    pub async fn process_event(&self, event: OrderEvent) -> Result<(), Err> {
+    pub async fn update_order(&self, event: OrderEvent) -> Result<(), Err> {
         println!("{event:?}");
-        let order = self.order_store.load(&event.order_id()).await?;
-        let order = apply_event(order, event)?;
-        println!("{order:?}");
-        self.order_store.save(order).await
+        let current = self.order_store.load(&event.order_id()).await?;
+        let updated = next_order_state(current, event)?;
+        println!("{updated:?}");
+        self.order_store.save(updated).await
     }
 }
 
@@ -185,23 +185,23 @@ async fn setup_source(bootstrap_servers: &str) -> Result<KafkaSource<String, Ord
     builder.subscribe_with_topics(vec![TOPIC.to_string()]).await
 }
 
-async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
+async fn consume_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
     let oms = Arc::new(SimpleOms::default());
-    let process_event = move |_: &String, event| {
+    let handle_event = move |_: &String, event| {
         let oms = oms.clone();
-        async move { oms.process_event(event).await }
+        async move { oms.update_order(event).await }
     };
     let source = setup_source(bootstrap_servers).await?;
-    let mut handle = KeyedExecutor::new(source).spawn(process_event.clone());
+    let mut executor = KeyedExecutor::new(source).spawn(handle_event.clone());
     let mut recovery = false;
     loop {
         tokio::select! {
             _ = sleep(BACKOFF_TIMEOUT), if recovery => {
                 let source = setup_source(bootstrap_servers).await?;
-                handle = KeyedExecutor::new(source).spawn(process_event.clone());
+                executor = KeyedExecutor::new(source).spawn(handle_event.clone());
                 recovery = false;
             },
-            result = handle.join(), if !recovery => match result {
+            result = executor.join(), if !recovery => match result {
                 Some(Ok(_)) => {
                     println!("application stopped");
                     return Ok(());
@@ -216,7 +216,7 @@ async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
             signal = shutdown_signal() => {
                 signal?;
                 println!("shutdown requested");
-                handle.cancel();
+                executor.cancel();
             }
         };
     }
@@ -227,7 +227,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let kafka = Kafka::default().with_tag("4.0.1").start().await?;
     let bootstrap_servers = format!("{}:{}", kafka.get_host().await?, kafka.get_host_port_ipv4(KAFKA_PORT).await?);
     publish_events(&bootstrap_servers).await?;
-    process_events(&bootstrap_servers).await
+    consume_events(&bootstrap_servers).await
 }
 
 async fn shutdown_signal() -> Result<(), Box<dyn Error>> {
