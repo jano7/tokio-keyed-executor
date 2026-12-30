@@ -93,7 +93,6 @@ pub struct Order {
 pub fn next_order_state(order: Option<Order>, event: OrderEvent) -> Result<Order, Err> {
     match (order, event) {
         (Some(order), event) if order.order_id != event.order_id() => Err(format!("order {} but event for order {}", order.order_id, event.order_id())),
-        // Kafka can replay an uncommitted batch after some updates have already been saved.
         (Some(order), event) if order.event_sequence >= event.event_sequence() => Ok(order),
         (None, OrderEvent::OrderAccepted { order_id, quantity, event_sequence }) => {
             Ok(Order { order_id, status: OrderStatus::Working, quantity, filled_quantity: 0, avg_price: 0.0, event_sequence })
