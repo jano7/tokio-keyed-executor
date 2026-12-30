@@ -186,23 +186,19 @@ async fn setup_source(bootstrap_servers: &str) -> Result<KafkaSource<String, Ord
 }
 
 async fn process_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
-    let simple_oms = Arc::new(SimpleOms::default());
-    let source = setup_source(bootstrap_servers).await?;
-    let oms = simple_oms.clone();
-    let mut handle = KeyedExecutor::new(source).spawn(move |_, event| {
+    let oms = Arc::new(SimpleOms::default());
+    let process_event = move |_: &String, event| {
         let oms = oms.clone();
         async move { oms.process_event(event).await }
-    });
+    };
+    let source = setup_source(bootstrap_servers).await?;
+    let mut handle = KeyedExecutor::new(source).spawn(process_event.clone());
     let mut recovery = false;
     loop {
         tokio::select! {
             _ = sleep(BACKOFF_TIMEOUT), if recovery => {
                 let source = setup_source(bootstrap_servers).await?;
-                let oms = simple_oms.clone();
-                handle = KeyedExecutor::new(source).spawn(move |_, event| {
-                    let oms = oms.clone();
-                    async move { oms.process_event(event).await }
-                });
+                handle = KeyedExecutor::new(source).spawn(process_event.clone());
                 recovery = false;
             },
             result = handle.join(), if !recovery => match result {
