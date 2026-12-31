@@ -105,7 +105,8 @@ where
             };
             for record in &records {
                 let (Some(key), Some(value)) = (record.key(), record.value()) else {
-                    return Err(Error::serialization(format!("null key or value in {}-{}", record.topic(), record.partition())));
+                    let field = if record.key().is_none() { "key" } else { "value" };
+                    return Err(Error::serialization(format!("null {field} in {}-{} at offset {}", record.topic(), record.partition(), record.offset())));
                 };
                 self.buffered.push_back((key.clone(), value.clone()));
             }

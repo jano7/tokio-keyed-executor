@@ -276,7 +276,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         };
         match result {
             Ok(()) => return Ok(()),
-            Err(ExecutorError::Source(err)) if err.is_record_deserialization_error() => return Err(Box::new(err)),
+            Err(ExecutorError::Source(err)) if err.is_serialization_error() => return Err(Box::new(err)),
             Err(ExecutorError::Source(err)) => eprintln!("Kafka failed: {err}"),
             Err(ExecutorError::Task(err)) => eprintln!("order store failed: {err}"),
             Err(ExecutorError::Worker(err)) => return Err(err),
