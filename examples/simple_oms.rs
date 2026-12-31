@@ -113,7 +113,7 @@ pub fn next_order_state(order: Option<Order>, event: OrderEvent) -> Result<Order
         }
         (Some(order), OrderEvent::OrderExecuted { event_sequence, fill_quantity, price, .. }) => {
             let filled_quantity = order.filled_quantity + fill_quantity;
-            let status = if order.quantity == fill_quantity { OrderStatus::Filled } else { OrderStatus::Working };
+            let status = if order.quantity == filled_quantity { OrderStatus::Filled } else { OrderStatus::Working };
             let avg_price = (order.filled_quantity as Price * order.avg_price + fill_quantity as Price * price) / filled_quantity as Price;
             Ok(Order { event_sequence, status, filled_quantity, avg_price, ..order })
         }
