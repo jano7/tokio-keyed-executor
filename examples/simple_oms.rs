@@ -185,7 +185,7 @@ static ORDER_EVENTS: [OrderEvent; 5] = [
     OrderEvent::OrderExecuted { order_id: 1, event_sequence: 5, fill_quantity: 80, price: 12.50 },
 ];
 
-async fn publish_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
+async fn publish_sample_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
     let props = HashMap::from([("bootstrap.servers".to_string(), bootstrap_servers.to_string())]);
     let producer = KafkaProducer::<String, OrderEvent>::new(ProducerConfig::new(&props)?, StringSerializer::new(), OrderEventSerializer)?;
     for event in &ORDER_EVENTS {
@@ -209,19 +209,56 @@ async fn setup_source(bootstrap_servers: &str) -> Result<KafkaSource<String, Ord
     builder.subscribe_with_topics(vec![TOPIC.to_string()]).await
 }
 
-async fn consume_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
+async fn stop_executor(mut executor: ExecutorHandle<KafkaError, Err>) -> Result<(), Box<dyn Error>> {
+    executor.cancel();
+    let result = match timeout(SHUTDOWN_TIMEOUT, executor.join()).await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("shutdown timed out after {SHUTDOWN_TIMEOUT:?}, aborting executor");
+            executor.abort();
+            executor.join().await
+        }
+    };
+    result.ok_or("executor closed")?.map_err(|err| format!("executor failed during shutdown: {err:?}").into())
+}
+
+async fn shutdown_signal() -> Result<(), Box<dyn Error>> {
+    #[cfg(unix)]
+    {
+        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = signal::ctrl_c() => result?,
+            _ = terminate.recv() => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    signal::ctrl_c().await?;
+
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
+    let kafka = Kafka::default().with_tag("4.0.1").start().await?;
+    let bootstrap_servers = format!("{}:{}", kafka.get_host().await?, kafka.get_host_port_ipv4(KAFKA_PORT).await?);
+
+    publish_sample_events(&bootstrap_servers).await?;
+
     let oms = Arc::new(SimpleOms::default());
     let handle_event = move |_: &String, event| {
         let oms = oms.clone();
         async move { oms.update_order(event).await }
     };
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
+
     loop {
         let source = tokio::select! {
             biased;
             signal = &mut shutdown => return signal,
-            result = setup_source(bootstrap_servers) => result,
+            result = setup_source(&bootstrap_servers) => result,
         };
         let result = match source {
             Err(err) => Err(ExecutorError::Source(err)),
@@ -249,41 +286,4 @@ async fn consume_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
             _ = sleep(BACKOFF_TIMEOUT) => {}
         }
     }
-}
-
-async fn stop_executor(mut executor: ExecutorHandle<KafkaError, Err>) -> Result<(), Box<dyn Error>> {
-    executor.cancel();
-    let result = match timeout(SHUTDOWN_TIMEOUT, executor.join()).await {
-        Ok(result) => result,
-        Err(_) => {
-            eprintln!("shutdown timed out after {SHUTDOWN_TIMEOUT:?}, aborting executor");
-            executor.abort();
-            executor.join().await
-        }
-    };
-    result.ok_or("executor closed")?.map_err(|err| format!("executor failed during shutdown: {err:?}").into())
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let kafka = Kafka::default().with_tag("4.0.1").start().await?;
-    let bootstrap_servers = format!("{}:{}", kafka.get_host().await?, kafka.get_host_port_ipv4(KAFKA_PORT).await?);
-    publish_events(&bootstrap_servers).await?;
-    consume_events(&bootstrap_servers).await
-}
-
-async fn shutdown_signal() -> Result<(), Box<dyn Error>> {
-    #[cfg(unix)]
-    {
-        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            result = signal::ctrl_c() => result?,
-            _ = terminate.recv() => {}
-        }
-    }
-
-    #[cfg(not(unix))]
-    signal::ctrl_c().await?;
-
-    Ok(())
 }
