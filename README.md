@@ -70,7 +70,7 @@ The first two examples publish three readings, print them in order for each mete
 
 - [JetStream][jetstream-example] uses the NATS subject as the key. Its [pull consumer][jetstream-source] uses `AckPolicy::Explicit` to acknowledge each message after its task succeeds.
 - [Kafka][kafka-example] uses the record key as the meter ID. Its [source][kafka-source] disables automatic commits and commits offsets only after all records from a poll finish successfully.
-- [Simple OMS][simple-oms-example] processes Kafka events in sequence for each order. It logs rejected order events and counts them as processed so the batch can commit. It waits 10 seconds before retrying transient Kafka errors or order store failures and ignores events already applied to the in-memory store. Other Kafka errors and worker failures stop the example. Ctrl+C or SIGTERM on Unix stops retries and gives the executor 10 seconds to drain and flush before aborting.
+- [Simple OMS][simple-oms-example] processes Kafka events in sequence for each order. The OMS logs rejected order events and counts them as processed so the batch can commit. It waits 10 seconds before retrying other Kafka source errors or order store failures and ignores events already applied to the in-memory store. A record failing to deserialize or a worker failure stops the example. Ctrl+C or SIGTERM on Unix stops retries and gives the executor 10 seconds to drain and flush before aborting.
 
 If startup fails with `SocketNotFoundError("/var/run/docker.sock")`, check that the daemon is running. If it uses a different socket, set `DOCKER_HOST` to that socket's `unix://` URI before running the example.
 
