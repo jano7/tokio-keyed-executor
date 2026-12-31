@@ -20,7 +20,7 @@ use tokio::{
     sync::RwLock,
     time::{sleep, timeout},
 };
-use tokio_keyed_executor::{ExecutorHandle, KeyedExecutor};
+use tokio_keyed_executor::{ExecutorError, ExecutorHandle, KeyedExecutor};
 
 type OrderId = u32;
 type Quantity = i32;
@@ -90,10 +90,10 @@ pub struct Order {
     pub event_sequence: u64,
 }
 
-pub fn next_order_state(order: Option<Order>, event: OrderEvent) -> Result<Order, Err> {
+pub fn next_order_state(order: Option<Order>, event: OrderEvent) -> Result<Option<Order>, Err> {
     match (order, event) {
         (Some(order), event) if order.order_id != event.order_id() => Err(format!("order {} but event for order {}", order.order_id, event.order_id())),
-        (Some(order), event) if order.event_sequence >= event.event_sequence() => Ok(order),
+        (Some(order), event) if order.event_sequence >= event.event_sequence() => Ok(None),
         (Some(order), _) if matches!(order.status, OrderStatus::Cancelled | OrderStatus::Filled) => {
             Err(format!("order {} is already {:?}", order.order_id, order.status))
         }
@@ -101,7 +101,7 @@ pub fn next_order_state(order: Option<Order>, event: OrderEvent) -> Result<Order
             Err(format!("order {order_id} requires a positive quantity, got {quantity}"))
         }
         (None, OrderEvent::OrderAccepted { order_id, quantity, event_sequence }) => {
-            Ok(Order { order_id, status: OrderStatus::Working, quantity, filled_quantity: 0, avg_price: 0.0, event_sequence })
+            Ok(Some(Order { order_id, status: OrderStatus::Working, quantity, filled_quantity: 0, avg_price: 0.0, event_sequence }))
         }
         (None, OrderEvent::OrderAmended { order_id, .. } | OrderEvent::OrderCanceled { order_id, .. } | OrderEvent::OrderExecuted { order_id, .. }) => {
             Err(format!("order {order_id} does not exist"))
@@ -111,14 +111,14 @@ pub fn next_order_state(order: Option<Order>, event: OrderEvent) -> Result<Order
             Err(format!("invalid amended quantity {new_quantity} for order {} with {} already filled", order.order_id, order.filled_quantity))
         }
         (Some(order), OrderEvent::OrderAmended { event_sequence, new_quantity, .. }) if order.filled_quantity == new_quantity => {
-            Ok(Order { status: OrderStatus::Filled, quantity: new_quantity, event_sequence, ..order })
+            Ok(Some(Order { status: OrderStatus::Filled, quantity: new_quantity, event_sequence, ..order }))
         }
-        (Some(order), OrderEvent::OrderAmended { event_sequence, new_quantity, .. }) => Ok(Order { quantity: new_quantity, event_sequence, ..order }),
+        (Some(order), OrderEvent::OrderAmended { event_sequence, new_quantity, .. }) => Ok(Some(Order { quantity: new_quantity, event_sequence, ..order })),
         (Some(order), OrderEvent::OrderCanceled { event_sequence, .. }) if order.filled_quantity == 0 => {
-            Ok(Order { status: OrderStatus::Cancelled, event_sequence, ..order })
+            Ok(Some(Order { status: OrderStatus::Cancelled, event_sequence, ..order }))
         }
         (Some(order), OrderEvent::OrderCanceled { event_sequence, .. }) => {
-            Ok(Order { status: OrderStatus::Filled, quantity: order.filled_quantity, event_sequence, ..order })
+            Ok(Some(Order { status: OrderStatus::Filled, quantity: order.filled_quantity, event_sequence, ..order }))
         }
         (Some(order), OrderEvent::OrderExecuted { event_sequence, fill_quantity, price, .. }) => {
             let remaining = order.quantity - order.filled_quantity;
@@ -128,7 +128,7 @@ pub fn next_order_state(order: Option<Order>, event: OrderEvent) -> Result<Order
             let filled_quantity = order.filled_quantity + fill_quantity;
             let status = if order.quantity == filled_quantity { OrderStatus::Filled } else { OrderStatus::Working };
             let avg_price = (order.filled_quantity as Price * order.avg_price + fill_quantity as Price * price) / filled_quantity as Price;
-            Ok(Order { event_sequence, status, filled_quantity, avg_price, ..order })
+            Ok(Some(Order { event_sequence, status, filled_quantity, avg_price, ..order }))
         }
     }
 }
@@ -159,9 +159,17 @@ impl SimpleOms {
     pub async fn update_order(&self, event: OrderEvent) -> Result<(), Err> {
         println!("{event:?}");
         let current = self.order_store.load(&event.order_id()).await?;
-        let updated = next_order_state(current, event)?;
-        println!("{updated:?}");
-        self.order_store.save(updated).await
+        match next_order_state(current, event) {
+            Ok(Some(updated)) => {
+                println!("{updated:?}");
+                self.order_store.save(updated).await
+            }
+            Ok(None) => Ok(()), // duplicate event
+            Err(reason) => {
+                eprintln!("event rejected: {reason}");
+                Ok(())
+            }
+        }
     }
 }
 
@@ -215,23 +223,25 @@ async fn consume_events(bootstrap_servers: &str) -> Result<(), Box<dyn Error>> {
             signal = &mut shutdown => return signal,
             result = setup_source(bootstrap_servers) => result,
         };
-        match source {
-            Err(err) => eprintln!("Kafka setup failed: {err}"),
+        let result = match source {
+            Err(err) => Err(ExecutorError::Source(err)),
             Ok(source) => {
                 let mut executor = KeyedExecutor::new(source).spawn(handle_event.clone());
-                let result = tokio::select! {
+                tokio::select! {
                     biased;
                     signal = &mut shutdown => {
                         stop_executor(executor).await?;
                         return signal;
                     }
                     result = executor.join() => result.ok_or("executor closed")?,
-                };
-                match result {
-                    Ok(()) => return Ok(()),
-                    Err(err) => eprintln!("executor failed: {err:?}"),
                 }
             }
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(ExecutorError::Source(err)) => eprintln!("Kafka failed: {err}"),
+            Err(ExecutorError::Task(err)) => eprintln!("order store failed: {err}"),
+            Err(ExecutorError::Worker(err)) => return Err(err),
         }
         eprintln!("retrying in {BACKOFF_TIMEOUT:?}");
         tokio::select! {
