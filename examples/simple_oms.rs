@@ -94,6 +94,9 @@ pub fn next_order_state(order: Option<Order>, event: OrderEvent) -> Result<Order
     match (order, event) {
         (Some(order), event) if order.order_id != event.order_id() => Err(format!("order {} but event for order {}", order.order_id, event.order_id())),
         (Some(order), event) if order.event_sequence >= event.event_sequence() => Ok(order),
+        (Some(order), _) if matches!(order.status, OrderStatus::Cancelled | OrderStatus::Filled) => {
+            Err(format!("order {} is already {:?}", order.order_id, order.status))
+        }
         (None, OrderEvent::OrderAccepted { order_id, quantity, .. }) if quantity <= 0 => {
             Err(format!("order {order_id} requires a positive quantity, got {quantity}"))
         }
