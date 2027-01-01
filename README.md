@@ -54,6 +54,18 @@ To drain work, end the input and await `handle.join()` or read the mapped stream
 
 Calling `handle.abort()`, dropping the handle, or dropping the mapped stream requests an abort. An abort can interrupt both draining and flushing, even after `handle.cancel()`. The executor skips the flush if it hasn't started and drops an in-progress flush without retrying. Some acknowledgements may already have been persisted.
 
+## Benchmark processing throughput
+
+Run `cargo bench --bench processing` to compare a sequential receive loop on a single Tokio thread with a `KeyedExecutor` using four workers on four runtime threads and up to 64 items in flight.
+
+The benchmark measures minimal work, CPU work and a simulated asynchronous wait of 1 ms per item. Each workload runs with a single key (`1`), 64 keys in round-robin order (`64`) and bursts of repeated keys (`zipf_bursts`).
+
+For each burst, the benchmark selects one of 64 keys from a Zipf distribution with exponent 1.1. Each burst lasts at least one event and has a 25% chance of ending after each event, giving a geometric distribution with a mean of four events. Consecutive bursts can pick the same key. Run `cargo bench --bench processing -- zipf_bursts` to measure just this pattern.
+
+Both implementations replay the same precomputed sequence from a prefilled channel. The burst generator uses a fixed seed of 42. Timing includes executor startup and draining, and excludes runtime creation, sequence generation and channel setup.
+
+Criterion reports time per batch and throughput in items per second with confidence intervals. Compare `single_threaded` and `keyed` for the same workload and key pattern in `target/criterion/report/index.html`. On subsequent runs, Criterion compares each benchmark with its own previous result.
+
 ## Run the broker examples
 
 The crate includes three examples in `examples/`. They use Testcontainers to start a temporary broker and require a running Docker-compatible daemon.

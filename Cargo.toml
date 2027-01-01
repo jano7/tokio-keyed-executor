@@ -16,6 +16,10 @@ all-features = true
 [features]
 stream = ["dep:tokio-stream"]
 
+[[bench]]
+name = "processing"
+harness = false
+
 [dependencies]
 hashbrown = { version = "0.17.2", default-features = false, features = [
     "default-hasher",
@@ -28,9 +32,12 @@ tokio-util = "0.7.20"
 [dev-dependencies]
 async-nats = { version = "0.53.0", default-features = false, features = ["jetstream"] }
 confluent-kafka = "1.1.0"
+criterion = "0.8.2"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+rand_chacha = "0.10.1"
+rand_distr = "0.6.0"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 testcontainers-modules = { version = "0.16.0", features = ["kafka", "nats"] }
-thiserror = "2.0.27"
+thiserror = "2.0.31"
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "signal"] }
