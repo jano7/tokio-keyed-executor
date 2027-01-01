@@ -246,7 +246,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let kafka = Kafka::default().with_tag("4.0.1").start().await?;
     let bootstrap_servers = format!("{}:{}", kafka.get_host().await?, kafka.get_host_port_ipv4(KAFKA_PORT).await?);
 
-    publish_sample_events(&bootstrap_servers).await?;
+    tokio::select! {
+        biased;
+        signal = &mut shutdown => return signal,
+        result = publish_sample_events(&bootstrap_servers) => result?
+    }
 
     let oms = Arc::new(SimpleOms::default());
     let handle_event = move |_: &String, event| {
@@ -255,27 +259,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     loop {
-        let source = tokio::select! {
-            biased;
-            signal = &mut shutdown => return signal,
-            result = setup_source(&bootstrap_servers) => result,
+        let mut executor = None;
+        let run_oms = async {
+            let source = setup_source(&bootstrap_servers).await.map_err(ExecutorError::Source)?;
+            let handle = executor.insert(KeyedExecutor::new(source).spawn(handle_event.clone()));
+            handle.join().await.transpose()
         };
-        let result = match source {
-            Err(err) => Err(ExecutorError::Source(err)),
-            Ok(source) => {
-                let mut executor = KeyedExecutor::new(source).spawn(handle_event.clone());
-                tokio::select! {
-                    biased;
-                    signal = &mut shutdown => {
-                        stop_executor(executor).await?;
-                        return signal;
-                    }
-                    result = executor.join() => result.ok_or("executor closed")?,
+
+        let result = tokio::select! {
+            biased;
+            signal = &mut shutdown => {
+                if let Some(executor) = executor {
+                    stop_executor(executor).await?;
                 }
+                return signal;
             }
+            result = run_oms => result,
         };
         match result {
-            Ok(()) => return Ok(()),
+            Ok(result) => return result.ok_or("executor closed".into()),
             Err(ExecutorError::Source(err)) if err.is_serialization_error() => return Err(Box::new(err)),
             Err(ExecutorError::Source(err)) => eprintln!("Kafka failed: {err}"),
             Err(ExecutorError::Task(err)) => eprintln!("order store failed: {err}"),
