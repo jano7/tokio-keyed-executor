@@ -196,7 +196,7 @@ async fn publish_sample_events(bootstrap_servers: &str) -> Result<(), Box<dyn Er
     Ok(())
 }
 
-async fn setup_source(bootstrap_servers: &str) -> Result<KafkaSource<String, OrderEvent>, KafkaError> {
+async fn create_order_event_source(bootstrap_servers: &str) -> Result<KafkaSource<String, OrderEvent>, KafkaError> {
     let props = HashMap::from([
         ("bootstrap.servers".to_string(), bootstrap_servers.to_string()),
         ("group.id".to_string(), "oms".to_string()),
@@ -210,12 +210,12 @@ async fn setup_source(bootstrap_servers: &str) -> Result<KafkaSource<String, Ord
 }
 
 async fn start_executor(bootstrap_servers: &str, oms: Arc<SimpleOms>) -> Result<ExecutorHandle<KafkaError, Err>, KafkaError> {
-    let source = setup_source(bootstrap_servers).await?;
-    let handle_event = move |_: &String, event| {
+    let source = create_order_event_source(bootstrap_servers).await?;
+    let handle_order_event = move |_: &String, event| {
         let oms = oms.clone();
         async move { oms.update_order(event).await }
     };
-    Ok(KeyedExecutor::new(source).spawn(handle_event))
+    Ok(KeyedExecutor::new(source).spawn(handle_order_event))
 }
 
 async fn stop_executor(mut executor: ExecutorHandle<KafkaError, Err>) -> Result<(), Box<dyn Error>> {
