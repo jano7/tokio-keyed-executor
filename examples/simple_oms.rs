@@ -209,24 +209,16 @@ async fn setup_source(bootstrap_servers: &str) -> Result<KafkaSource<String, Ord
     builder.subscribe_with_topics(vec![TOPIC.to_string()]).await
 }
 
-async fn run_oms(
-    bootstrap_servers: &str,
-    oms: Arc<SimpleOms>,
-    executor: &mut Option<ExecutorHandle<KafkaError, Err>>,
-) -> Result<(), ExecutorError<KafkaError, Err>> {
-    let source = setup_source(bootstrap_servers).await.map_err(ExecutorError::Source)?;
+async fn start_executor(bootstrap_servers: &str, oms: Arc<SimpleOms>) -> Result<ExecutorHandle<KafkaError, Err>, KafkaError> {
+    let source = setup_source(bootstrap_servers).await?;
     let handle_event = move |_: &String, event| {
         let oms = oms.clone();
         async move { oms.update_order(event).await }
     };
-    let handle = executor.insert(KeyedExecutor::new(source).spawn(handle_event));
-    match handle.join().await {
-        Some(Ok(_)) | None => Ok(()),
-        Some(Err(err)) => Err(err),
-    }
+    Ok(KeyedExecutor::new(source).spawn(handle_event))
 }
 
-async fn stop_oms(mut executor: ExecutorHandle<KafkaError, Err>) -> Result<(), Box<dyn Error>> {
+async fn stop_executor(mut executor: ExecutorHandle<KafkaError, Err>) -> Result<(), Box<dyn Error>> {
     executor.cancel();
     let result = match timeout(SHUTDOWN_TIMEOUT, executor.join()).await {
         Ok(result) => result,
@@ -269,18 +261,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
         result = publish_sample_events(&bootstrap_servers) => result?
     }
 
-    let mut executor = None;
     let oms = Arc::new(SimpleOms::default());
     loop {
-        let result = tokio::select! {
+        let started = tokio::select! {
             biased;
-            signal = &mut shutdown => {
-                if let Some(executor) = executor {
-                    stop_oms(executor).await?;
+            signal = &mut shutdown => return signal,
+            result = start_executor(&bootstrap_servers, oms.clone()) => result,
+        };
+        let result = match started {
+            Ok(mut executor) => tokio::select! {
+                biased;
+                signal = &mut shutdown => {
+                    stop_executor(executor).await?;
+                    return signal;
                 }
-                return signal;
-            }
-            result = run_oms(&bootstrap_servers, oms.clone(), &mut executor) => result
+                result = executor.join() => result.unwrap_or(Ok(())),
+            },
+            Err(err) => Err(ExecutorError::Source(err)),
         };
         match result {
             Ok(_) => return Err("executor closed unexpectedly".into()),
