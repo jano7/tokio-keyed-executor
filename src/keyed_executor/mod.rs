@@ -12,6 +12,41 @@ use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use worker::{Worker, WorkerSet};
 
+/// Configures a pool of Tokio workers that process a [`Source`] in order per key.
+///
+/// Each task finishes before the next task for the same key starts. Tasks for
+/// different keys can run concurrently and finish in any order. Processing
+/// starts when you call [`spawn`](Self::spawn).
+///
+/// # Examples
+///
+/// Order 7 always prints `created` before `shipped`. Order 8 can print
+/// before, between, or after those events.
+///
+/// ```
+/// use std::convert::Infallible;
+/// use tokio::sync::mpsc;
+/// use tokio_keyed_executor::KeyedExecutor;
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() {
+/// let (sender, input) = mpsc::channel(3);
+/// let mut handle = KeyedExecutor::new(input)
+///     .num_workers(2)
+///     .max_in_flight(8)
+///     .spawn(|&order, event| async move {
+///         println!("Order {order} {event}");
+///         Ok::<_, Infallible>(())
+///     });
+///
+/// sender.send((7, "created")).await.unwrap();
+/// sender.send((8, "created")).await.unwrap();
+/// sender.send((7, "shipped")).await.unwrap();
+/// drop(sender); // Signal the end of input.
+///
+/// handle.join().await.unwrap().unwrap();
+/// # }
+/// ```
 #[must_use = "call spawn to start processing the source"]
 pub struct KeyedExecutor<Input, HashBuilder = DefaultHashBuilder> {
     source: Input,
@@ -21,6 +56,14 @@ pub struct KeyedExecutor<Input, HashBuilder = DefaultHashBuilder> {
 }
 
 impl<Input> KeyedExecutor<Input> {
+    /// Creates an executor for `source` using [`hashbrown::DefaultHashBuilder`].
+    ///
+    /// Both [`num_workers`](Self::num_workers) and [`max_in_flight`](Self::max_in_flight)
+    /// default to the current Tokio runtime's worker count, with a minimum of two.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime.
     pub fn new<Key, Value>(source: Input) -> Self
     where
         Input: Source<Key, Value>,
@@ -31,20 +74,53 @@ impl<Input> KeyedExecutor<Input> {
 }
 
 impl<Input, HashBuilder> KeyedExecutor<Input, HashBuilder> {
+    /// Limits the total number of queued and running items across all keys.
+    ///
+    /// Each item counts toward the limit until the executor reports its
+    /// success to [`Source::on_processed`]. The limit must be at least
+    /// [`num_workers`](Self::num_workers) when you call [`spawn`](Self::spawn).
     pub fn max_in_flight(mut self, limit: usize) -> Self {
         self.max_in_flight = limit;
         self
     }
 
+    /// Sets the number of workers, limiting how many keys can run concurrently.
+    ///
+    /// Changing this setting leaves [`max_in_flight`](Self::max_in_flight)
+    /// unchanged. [`spawn`](Self::spawn) requires at least two workers.
     pub fn num_workers(mut self, limit: usize) -> Self {
         self.num_workers = limit;
         self
     }
 
+    /// Sets the [`BuildHasher`] used to look up the worker for each active key.
+    ///
+    /// For the standard library's randomized hashing, pass
+    /// [`std::hash::RandomState::new()`].
     pub fn hasher<NewHashBuilder: BuildHasher>(self, hash_builder: NewHashBuilder) -> KeyedExecutor<Input, NewHashBuilder> {
         KeyedExecutor { source: self.source, max_in_flight: self.max_in_flight, num_workers: self.num_workers, hash_builder }
     }
 
+    /// Starts processing on the current Tokio runtime.
+    ///
+    /// Each worker calls its own clone of `task` with a borrowed key and an
+    /// owned value. Copy or clone the key before moving it into the returned
+    /// future. Once a key's queue drains, a different worker may handle its
+    /// next item.
+    ///
+    /// At the end of input or after [`ExecutorHandle::cancel`], the executor
+    /// finishes outstanding work and calls [`Source::flush`]. Dropping the
+    /// handle requests an [abort](ExecutorHandle::abort), which can interrupt
+    /// both draining and flushing.
+    ///
+    /// Await [`ExecutorHandle::join`] to observe the result. A source read
+    /// error, task error, or worker panic stops processing for all keys and
+    /// skips the flush. These failures and flush errors are reported as
+    /// [`ExecutorError`].
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime or unless `2 <= num_workers <= max_in_flight`.
     pub fn spawn<Key, Value, Task, TaskFuture, TaskError>(self, task: Task) -> ExecutorHandle<Input::Error, TaskError>
     where
         Input: Source<Key, Value> + Send + 'static,
@@ -124,5 +200,24 @@ impl<Input, HashBuilder> KeyedExecutor<Input, HashBuilder> {
             result
         });
         ExecutorHandle::new(join_handle, cancel_token, abort_token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KeyedExecutor;
+    use tokio::{runtime::Builder, sync::mpsc};
+
+    #[test]
+    fn default_limits_follow_runtime_worker_count_with_a_minimum_of_two() {
+        for (threads, expected) in [(1, 2), (3, 3)] {
+            let runtime = Builder::new_multi_thread().worker_threads(threads).build().unwrap();
+            let _guard = runtime.enter();
+            let (_, input) = mpsc::channel::<((), ())>(1);
+            let executor = KeyedExecutor::new(input);
+
+            assert_eq!(executor.num_workers, expected);
+            assert_eq!(executor.max_in_flight, expected);
+        }
     }
 }
