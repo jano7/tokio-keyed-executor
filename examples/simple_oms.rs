@@ -209,7 +209,24 @@ async fn setup_source(bootstrap_servers: &str) -> Result<KafkaSource<String, Ord
     builder.subscribe_with_topics(vec![TOPIC.to_string()]).await
 }
 
-async fn stop_executor(mut executor: ExecutorHandle<KafkaError, Err>) -> Result<(), Box<dyn Error>> {
+async fn run_oms(
+    bootstrap_servers: &str,
+    oms: Arc<SimpleOms>,
+    executor: &mut Option<ExecutorHandle<KafkaError, Err>>,
+) -> Result<(), ExecutorError<KafkaError, Err>> {
+    let source = setup_source(bootstrap_servers).await.map_err(ExecutorError::Source)?;
+    let handle_event = move |_: &String, event| {
+        let oms = oms.clone();
+        async move { oms.update_order(event).await }
+    };
+    let handle = executor.insert(KeyedExecutor::new(source).spawn(handle_event));
+    match handle.join().await {
+        Some(Ok(_)) | None => Ok(()),
+        Some(Err(err)) => Err(err),
+    }
+}
+
+async fn stop_oms(mut executor: ExecutorHandle<KafkaError, Err>) -> Result<(), Box<dyn Error>> {
     executor.cancel();
     let result = match timeout(SHUTDOWN_TIMEOUT, executor.join()).await {
         Ok(result) => result,
@@ -252,32 +269,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         result = publish_sample_events(&bootstrap_servers) => result?
     }
 
+    let mut executor = None;
     let oms = Arc::new(SimpleOms::default());
-    let handle_event = move |_: &String, event| {
-        let oms = oms.clone();
-        async move { oms.update_order(event).await }
-    };
-
     loop {
-        let mut executor = None;
-        let run_oms = async {
-            let source = setup_source(&bootstrap_servers).await.map_err(ExecutorError::Source)?;
-            let handle = executor.insert(KeyedExecutor::new(source).spawn(handle_event.clone()));
-            handle.join().await.transpose()
-        };
-
         let result = tokio::select! {
             biased;
             signal = &mut shutdown => {
                 if let Some(executor) = executor {
-                    stop_executor(executor).await?;
+                    stop_oms(executor).await?;
                 }
                 return signal;
             }
-            result = run_oms => result,
+            result = run_oms(&bootstrap_servers, oms.clone(), &mut executor) => result
         };
         match result {
-            Ok(result) => return result.ok_or("executor closed".into()),
+            Ok(_) => return Err("executor closed unexpectedly".into()),
             Err(ExecutorError::Source(err)) if err.is_serialization_error() => return Err(Box::new(err)),
             Err(ExecutorError::Source(err)) => eprintln!("Kafka failed: {err}"),
             Err(ExecutorError::Task(err)) => eprintln!("order store failed: {err}"),
