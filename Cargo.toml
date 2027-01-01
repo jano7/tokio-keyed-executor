@@ -20,6 +20,10 @@ stream = ["dep:tokio-stream"]
 name = "processing"
 harness = false
 
+[[bench]]
+name = "max_in_flight"
+harness = false
+
 [dependencies]
 hashbrown = { version = "0.17.2", default-features = false, features = [
     "default-hasher",

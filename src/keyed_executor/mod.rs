@@ -58,8 +58,9 @@ pub struct KeyedExecutor<Input, HashBuilder = DefaultHashBuilder> {
 impl<Input> KeyedExecutor<Input> {
     /// Creates an executor for `source` using [`hashbrown::DefaultHashBuilder`].
     ///
-    /// Both [`num_workers`](Self::num_workers) and [`max_in_flight`](Self::max_in_flight)
-    /// default to the current Tokio runtime's worker count, with a minimum of two.
+    /// [`num_workers`](Self::num_workers) defaults to the current Tokio runtime's
+    /// worker count, with a minimum of two. [`max_in_flight`](Self::max_in_flight)
+    /// defaults to eight times that initial worker count.
     ///
     /// # Panics
     ///
@@ -69,7 +70,7 @@ impl<Input> KeyedExecutor<Input> {
         Input: Source<Key, Value>,
     {
         let num_workers = Handle::current().metrics().num_workers().max(2);
-        Self { source, max_in_flight: num_workers, num_workers, hash_builder: DefaultHashBuilder::default() }
+        Self { source, max_in_flight: num_workers * 8, num_workers, hash_builder: DefaultHashBuilder::default() }
     }
 }
 
@@ -209,15 +210,15 @@ mod tests {
     use tokio::{runtime::Builder, sync::mpsc};
 
     #[test]
-    fn default_limits_follow_runtime_worker_count_with_a_minimum_of_two() {
-        for (threads, expected) in [(1, 2), (3, 3)] {
+    fn default_in_flight_limit_is_eight_times_the_initial_worker_count() {
+        for (threads, workers, max_in_flight) in [(1, 2, 16), (3, 3, 24)] {
             let runtime = Builder::new_multi_thread().worker_threads(threads).build().unwrap();
             let _guard = runtime.enter();
             let (_, input) = mpsc::channel::<((), ())>(1);
             let executor = KeyedExecutor::new(input);
 
-            assert_eq!(executor.num_workers, expected);
-            assert_eq!(executor.max_in_flight, expected);
+            assert_eq!(executor.num_workers, workers);
+            assert_eq!(executor.max_in_flight, max_in_flight);
         }
     }
 }

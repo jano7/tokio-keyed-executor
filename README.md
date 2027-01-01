@@ -47,8 +47,8 @@ Both APIs use hashbrown's default hasher. To use the standard library's randomiz
 
 Use `KeyedExecutor::new(input).max_in_flight(8).num_workers(4)` or `stream.keyed_map_with_limits(task, 8, 4)` to allow up to eight unfinished items and four workers. For a custom hasher, pass it last to `keyed_map_with_limits_and_hasher`.
 
-- `max_in_flight` counts queued and running items across all keys, including tasks waiting to send a result to the mapped stream's bounded output buffer.
-- `num_workers` limits how many keys can run concurrently. Both settings default to the Tokio runtime's worker count, with a minimum of two. The worker count must be at most `max_in_flight`.
+- `num_workers` limits how many keys can run concurrently. It defaults to the Tokio runtime's worker count, with a minimum of two, and must be at most `max_in_flight`.
+- `max_in_flight` counts queued and running items across all keys, including tasks waiting to send a result to the mapped stream's bounded output buffer. It defaults to eight times the initial worker count. Calling `.num_workers(...)` later leaves this limit unchanged.
 
 To drain work, end the input and await `handle.join()` or read the mapped stream to the end. For channel input, drop all senders. Calling `handle.cancel()` stops new reads, lets queued and running tasks finish, then flushes the source.
 
@@ -65,6 +65,14 @@ For each burst, the benchmark selects one of 64 keys from a Zipf distribution wi
 Both implementations replay the same precomputed sequence from a prefilled channel. The burst generator uses a fixed seed of 42. Timing includes executor startup and draining, and excludes runtime creation, sequence generation and channel setup.
 
 Criterion reports time per batch and throughput in items per second with confidence intervals. Compare `single_threaded` and `keyed` for the same workload and key pattern in `target/criterion/report/index.html`. On subsequent runs, Criterion compares each benchmark with its own previous result.
+
+### Tune `max_in_flight`
+
+Run `cargo bench --bench max_in_flight` to sweep the limit on the same `zipf_bursts` input. This benchmark uses Tokio's default multi-thread runtime and sets `num_workers` to the runtime's reported worker count. It requires at least two runtime threads.
+
+Each group names the worker count, workload and batch size. The last number in each result is the absolute `max_in_flight` limit. The async workload also runs with 512 events to check how well results from the short 64-event sequence hold up. Use `cargo bench --bench max_in_flight -- AsyncWait_512` to run just that group.
+
+Compare throughput within a group. When several limits give similar results, the smallest of those limits bounds the amount of queued work more tightly.
 
 ## Run the broker examples
 
